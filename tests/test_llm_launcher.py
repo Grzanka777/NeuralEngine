@@ -1442,17 +1442,31 @@ def test_qwen_projection_and_manifest_mismatch(
     import json
 
     profile = launcher.qwen36_profile()
-    assert profile.name == "current-qwen36"
-    assert profile.runtime_ctx == profile.client_ctx == 32768
+    assert profile.name == "qwen4-primary"
+    assert profile.runtime_ctx == profile.client_ctx == 131072
+    assert profile.max_output_tokens == 8192
     assert profile.destination() == {
+        "provider": "neuralengine-local",
+        "model": "qwen4-35b-a3b-ud-q4-k-xl",
+        "api": "openai-completions",
+        "base_url": "http://127.0.0.1:18086/v1",
+    }
+    assert profile.command()[0] == "/home/grzanka/build/llama-b12981/build/bin/llama-server"
+    assert str(profile.model).endswith("/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+    assert "-md" not in profile.command()
+
+    fallback = launcher.qwen36_profile("current-qwen36")
+    assert fallback.name == "current-qwen36"
+    assert fallback.runtime_ctx == fallback.client_ctx == 32768
+    assert fallback.destination() == {
         "provider": "neuralengine-local",
         "model": "qwen3.6-35b-a3b-q6",
         "api": "openai-completions",
         "base_url": "http://127.0.0.1:18086/v1",
     }
-    assert profile.command()[0] == "/usr/bin/llama-server"
-    assert str(profile.model).endswith("/Qwen3.6-35B-A3B-Q6_K.gguf")
-    assert "-md" not in profile.command()
+    assert fallback.command()[0] == "/usr/bin/llama-server"
+    assert str(fallback.model).endswith("/Qwen3.6-35B-A3B-Q6_K.gguf")
+
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
     manifest["runtime_profiles"][profile.name]["arguments"] += ["--host", "0.0.0.0"]
     (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
@@ -1473,28 +1487,34 @@ def test_qwen_missing_gguf_fails_closed(tmp_path: Path) -> None:
 def test_qwen_runtime_identity_is_pinned(monkeypatch: pytest.MonkeyPatch, mismatch: str) -> None:
     import subprocess
 
-    profile = launcher.qwen36_profile()
+    for profile_name in ("current-qwen36", "qwen4-primary"):
+        profile = launcher.qwen36_profile(profile_name)
 
-    def probe(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-        assert command[0] == str(profile.runtime)
-        version = (
-            f"version: {profile.runtime_version} "
-            f"(build {profile.runtime_build_number}, commit {profile.runtime_commit})"
-        )
-        result = (
-            ("version: other" if mismatch == "build" else version)
-            if command[1] == "--version"
-            else (
-                "Vulkan1: other"
-                if mismatch == "device"
-                else f"{profile.device}: {profile.device_name}"
+        def probe(
+            command: list[str], *, _profile: Any = profile, **_options: object
+        ) -> subprocess.CompletedProcess[str]:
+            assert command[0] == str(_profile.runtime)
+            version = (
+                f"version: {_profile.runtime_version} "
+                f"(build {_profile.runtime_build_number}, commit {_profile.runtime_commit})"
             )
-        )
-        return subprocess.CompletedProcess(command, 0, result, "")
+            result = (
+                ("version: other" if mismatch == "build" else version)
+                if command[1] == "--version"
+                else (
+                    "Vulkan1: other"
+                    if mismatch == "device"
+                    else f"{_profile.device}: {_profile.device_name}"
+                )
+            )
+            return subprocess.CompletedProcess(command, 0, result, "")
 
-    monkeypatch.setattr(launcher.subprocess, "run", probe)
-    with pytest.raises(launcher.LauncherError, match="identity mismatch|Vulkan device"):
-        launcher.verify_qwen36_runtime(profile)
+        monkeypatch.setattr(launcher.subprocess, "run", probe)
+        if profile_name == "qwen4-primary":
+            monkeypatch.setattr(launcher, "_verify_runtime_libraries", lambda *_a: None)
+            monkeypatch.setattr(launcher, "_controlled_runtime_dir", lambda p: p.runtime.parent)
+        with pytest.raises(launcher.LauncherError, match="identity mismatch|Vulkan device"):
+            launcher.verify_qwen36_runtime(profile)
 
 
 @pytest.mark.parametrize(
@@ -1619,23 +1639,24 @@ def _make_gguf_bytes(n_tensors: int, kv: dict[str, int]) -> bytes:
     return bytes(buf)
 
 
-def test_qwen4_candidate_manifest_valid_and_inactive() -> None:
+def test_qwen4_active_manifest_and_qwen36_fallback_valid() -> None:
     import json
 
-    active = launcher.qwen36_profile()
-    assert active.name == "current-qwen36"
-    assert active.runtime_ctx == active.client_ctx == 32768
-    assert active.max_output_tokens is None
+    fallback = launcher.qwen36_profile("current-qwen36")
+    assert fallback.name == "current-qwen36"
+    assert fallback.identity == "QWEN36"
+    assert fallback.runtime_ctx == fallback.client_ctx == 32768
+    assert fallback.max_output_tokens is None
 
-    candidate = launcher.qwen36_profile("qwen4-primary")
-    assert candidate.name == "qwen4-primary"
-    assert candidate.identity == "QWEN4"
-    assert candidate.runtime_ctx == candidate.client_ctx == 131072
-    assert candidate.max_output_tokens == 8192
-    assert len(candidate.shards) == 2
-    assert candidate.runtime_sha256 is not None
-    assert len(candidate.runtime_libraries) == 8
-    assert candidate.command() == (
+    active = launcher.qwen36_profile()
+    assert active.name == "qwen4-primary"
+    assert active.identity == "QWEN4"
+    assert active.runtime_ctx == active.client_ctx == 131072
+    assert active.max_output_tokens == 8192
+    assert len(active.shards) == 2
+    assert active.runtime_sha256 is not None
+    assert len(active.runtime_libraries) == 8
+    assert active.command() == (
         "/home/grzanka/build/llama-b12981/build/bin/llama-server",
         "-m",
         "/models/gguf/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
@@ -1667,9 +1688,14 @@ def test_qwen4_candidate_manifest_valid_and_inactive() -> None:
     )
 
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
-    assert manifest["roles"]["LOCAL_GENERAL"]["current_deployment_profile"] == "current-qwen36"
-    assert manifest["clients"]["pi"]["role_profiles"]["GENERAL"] == "current-qwen36"
-    assert manifest["clients"]["pi"]["local_profiles"] == ["current-qwen36"]
+    assert (
+        manifest["runtime_profiles"]["current-qwen36"]["selection_status"]
+        == "OPTIONAL_MANUAL_QWEN36"
+    )
+    assert manifest["runtime_profiles"]["qwen4-primary"]["selection_status"] == "ACTIVE_QWEN4"
+    assert manifest["roles"]["LOCAL_GENERAL"]["current_deployment_profile"] == "qwen4-primary"
+    assert manifest["clients"]["pi"]["role_profiles"]["GENERAL"] == "qwen4-primary"
+    assert manifest["clients"]["pi"]["local_profiles"] == ["qwen4-primary"]
 
 
 def test_qwen4_split_shard_verification(tmp_path: Path) -> None:
@@ -2137,7 +2163,7 @@ def test_qwen_loaded_model_identity_check_and_legacy_preservation(
     import json
 
     q4 = launcher.qwen36_profile("qwen4-primary")
-    q36 = launcher.qwen36_profile()
+    q36 = launcher.qwen36_profile("current-qwen36")
 
     class FakeResp:
         def __init__(self, status: int, body: bytes) -> None:
@@ -2286,3 +2312,63 @@ def test_qwen_stop_owned_succeeds_even_when_unready(
     )
     assert json.loads(capsys.readouterr().out)["result"] == "STOPPED"
     assert signals == [(321, 654)]
+
+
+def test_status_reports_active_qwen4_and_qwen36_fallback(capsys: Any) -> None:
+    q4 = launcher.qwen36_profile("qwen4-primary")
+    q36 = launcher.qwen36_profile("current-qwen36")
+    qwen_ports = lambda port: (  # noqa: E731
+        launcher.PortState(True, (777,), ("127.0.0.1:18086",))
+        if port == 18086
+        else launcher.PortState(False)
+    )
+
+    launcher.status_profiles(
+        port_reader=qwen_ports,
+        qwen_profiles=(q4, q36),
+        qwen_identity_checker=lambda pid, prof: pid == 777 and prof.name == "qwen4-primary",
+        qwen_health_check=lambda prof: prof.name == "qwen4-primary",
+    )
+    out_q4 = capsys.readouterr().out
+    assert "profile: QWEN4" in out_q4
+    assert "deployment profile: qwen4-primary" in out_q4
+    assert "active port: 18086" in out_q4
+    assert "health: OK" in out_q4
+    assert "pid: 777" in out_q4
+
+    launcher.status_profiles(
+        port_reader=qwen_ports,
+        qwen_profiles=(q4, q36),
+        qwen_identity_checker=lambda pid, prof: pid == 777 and prof.name == "current-qwen36",
+        qwen_health_check=lambda prof: prof.name == "current-qwen36",
+    )
+    out_q36 = capsys.readouterr().out
+    assert "profile: QWEN36" in out_q36
+    assert "deployment profile: current-qwen36" in out_q36
+    assert "active port: 18086" in out_q36
+    assert "health: OK" in out_q36
+    assert "pid: 777" in out_q36
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        launcher.PortState(True, (888,), ("127.0.0.1:18086",)),
+        launcher.PortState(True, (888, 889), ("127.0.0.1:18086",)),
+        launcher.PortState(True, (777,), ("0.0.0.0:18086",)),
+        launcher.PortState(True, (777,), ()),
+    ],
+)
+def test_status_refuses_foreign_or_ambiguous_qwen_listener(capsys: Any, state: Any) -> None:
+    q4 = launcher.qwen36_profile("qwen4-primary")
+    q36 = launcher.qwen36_profile("current-qwen36")
+    launcher.status_profiles(
+        port_reader=lambda port: state if port == 18086 else launcher.PortState(False),
+        qwen_profiles=(q4, q36),
+        qwen_identity_checker=lambda pid, prof: pid == 777 and prof.name == "qwen4-primary",
+        qwen_health_check=lambda _: True,
+    )
+    output = capsys.readouterr().out
+    assert "profile: unknown" in output
+    assert "deployment profile:" not in output
+    assert "health: not OK or unavailable" in output
