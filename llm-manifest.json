@@ -21,6 +21,35 @@
       "sha256": "5eab4fcad800d277cbfbc28294e699d3fc1d488ed3c4f735213752404af686c8",
       "size_bytes": 28514152480,
       "gguf_version": 3
+    },
+    "qwen4-ud-q4-k-xl": {
+      "model_id": "qwen4-35b-a3b-ud-q4-k-xl",
+      "artifact_path": "/models/gguf/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "display_name": "Qwen4 35B A3B UD-Q4_K_XL",
+      "kind": "chat",
+      "model_max_ctx": {
+        "tokens": 1048576,
+        "source": "GGUF metadata key qwen4exp.context_length"
+      },
+      "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+      "size_bytes": 24719106144,
+      "gguf_version": 3,
+      "shards": [
+        {
+          "index": 1,
+          "artifact_path": "/models/gguf/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "size_bytes": 24719106144,
+          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "gguf_version": 3
+        },
+        {
+          "index": 2,
+          "artifact_path": "/models/gguf/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "gguf_version": 3
+        }
+      ]
     }
   },
   "runtime_profiles": {
@@ -72,6 +101,100 @@
         "1",
         "--reasoning",
         "off",
+        "--host",
+        "{host}",
+        "--port",
+        "{port}"
+      ]
+    },
+    "qwen4-primary": {
+      "legacy_cli_alias": "qwen4",
+      "legacy_identity": "QWEN4",
+      "model_ref": "qwen4-ud-q4-k-xl",
+      "endpoint": {
+        "host": "127.0.0.1",
+        "port": 18086,
+        "path": "/v1"
+      },
+      "runtime": {
+        "binary": "/home/grzanka/build/llama-b12981/build/bin/llama-server",
+        "sha256": "bccb7175eccefff81e7672d8e558333533630bfb9d6961f742d478ff9800b16c",
+        "source_provenance": "/home/grzanka/build/llama-b12981/llama.cpp-b12981",
+        "backend": "Vulkan",
+        "device": "Vulkan0",
+        "version": "1.1.1-dev",
+        "build_number": 0,
+        "commit": "unknown",
+        "device_name": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+        "libraries": {
+          "libllama-server-impl.so": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libllama-server-impl.so",
+            "sha256": "a56c398ad77b945adf7824c2e3477de3892cfea2b584619ffab82f0e8324a836"
+          },
+          "libllama-common.so.1": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libllama-common.so.1.1.1",
+            "sha256": "29f7eb7f814b835a6ecc9122bf77db7f1cd0a1fdc09e386011577fabf7c4fdec"
+          },
+          "libmtmd.so.1": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libmtmd.so.1.1.1",
+            "sha256": "8e6f70860f5fa3b2029cb99bbf8b108ebb8beec0125c61ab36955aa2e04c0adf"
+          },
+          "libllama.so.1": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libllama.so.1.1.1",
+            "sha256": "c8646ac452e161d68268025f6425273557d817f06fd97dc61cda3d4ee64ff149"
+          },
+          "libggml.so.1": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libggml.so.1.2.0",
+            "sha256": "2449028d829d81dfe124f175006ae793ffd4799085d9ded45f0ba0a1ae77f782"
+          },
+          "libggml-cpu.so.1": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libggml-cpu.so.1.2.0",
+            "sha256": "ad9d9633bc2f3e6217355c4255f420744e127e3b79c3c486bc06f3f416252fab"
+          },
+          "libggml-vulkan.so.1": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libggml-vulkan.so.1.2.0",
+            "sha256": "ebef005684d36c4f7f4bba4611b3cb51507decf5d9fc4bc03f3dfacd86671253"
+          },
+          "libggml-base.so.1": {
+            "path": "/home/grzanka/build/llama-b12981/build/bin/libggml-base.so.1.2.0",
+            "sha256": "664a728afa1f79c90ca1992ea59c6c709650d9d46bb7d7adc3692f716a17d37b"
+          }
+        }
+      },
+      "context_layers": {
+        "model_max_ctx": {
+          "model_ref": "qwen4-ud-q4-k-xl"
+        },
+        "runtime_ctx": 131072,
+        "slot_ctx": 131072,
+        "client_effective_ctx": 131072
+      },
+      "max_output_tokens": 8192,
+      "selection_status": "CANDIDATE_INACTIVE_QWEN4",
+      "arguments": [
+        "-m",
+        "{model_path}",
+        "-dev",
+        "{device}",
+        "-ngl",
+        "99",
+        "-c",
+        "{runtime_ctx}",
+        "-b",
+        "1024",
+        "-ub",
+        "512",
+        "-fa",
+        "on",
+        "--jinja",
+        "--parallel",
+        "1",
+        "--reasoning",
+        "off",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "2",
         "--host",
         "{host}",
         "--port",
