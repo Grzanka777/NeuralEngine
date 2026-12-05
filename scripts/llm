@@ -10,6 +10,7 @@ import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -1433,9 +1434,406 @@ def verify_gguf_inventory(
         raise LauncherError(f"QWEN36 model refused: artifact SHA-256 mismatch: {path}")
 
 
-def verify_qwen36_runtime(profile: Qwen36Profile) -> None:
-    """Verify the pinned llama.cpp build and Vulkan device without loading weights."""
+_TRUSTED_SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/usr/lib64/")
+_GGUF_MAX_KV = 4096
+_GGUF_MAX_SKIP_BYTES = 1024 * 1024
+_GGUF_SCALAR_SIZES = {
+    0: 1,   # UINT8
+    1: 1,   # INT8
+    2: 2,   # UINT16
+    3: 2,   # INT16
+    4: 4,   # UINT32
+    5: 4,   # INT32
+    6: 4,   # FLOAT32
+    7: 1,   # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
 
+
+def _read_gguf_exact(handle: Any, size: int, path: Path) -> bytes:
+    data = handle.read(size)
+    if len(data) != size:
+        raise LauncherError(f"model refused: truncated GGUF metadata: {path}")
+    return cast(bytes, data)
+
+
+def _read_gguf_str(handle: Any, path: Path) -> str:
+    length = struct.unpack("<Q", _read_gguf_exact(handle, 8, path))[0]
+    if length > _GGUF_MAX_SKIP_BYTES:
+        raise LauncherError(f"model refused: oversized GGUF string metadata: {path}")
+    return _read_gguf_exact(handle, length, path).decode("utf-8", errors="replace")
+
+
+def _read_gguf_val(handle: Any, vtype: int, path: Path) -> Any:
+    if vtype == 8:
+        return _read_gguf_str(handle, path)
+    if vtype == 9:
+        elem_type, count = struct.unpack("<IQ", _read_gguf_exact(handle, 12, path))
+        if count > 1_000_000:
+            raise LauncherError(f"model refused: oversized GGUF array metadata: {path}")
+        if elem_type == 8:
+            for _ in range(count):
+                slen = struct.unpack("<Q", _read_gguf_exact(handle, 8, path))[0]
+                if slen > _GGUF_MAX_SKIP_BYTES:
+                    raise LauncherError(f"model refused: oversized GGUF array string: {path}")
+                handle.seek(slen, os.SEEK_CUR)
+            return None
+        elem_sz = _GGUF_SCALAR_SIZES.get(elem_type)
+        if elem_sz is None:
+            raise LauncherError(f"model refused: unsupported GGUF array element type {elem_type}")
+        handle.seek(count * elem_sz, os.SEEK_CUR)
+        return None
+    if vtype in {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12}:
+        fmt = {
+            0: "<B",
+            1: "<b",
+            2: "<H",
+            3: "<h",
+            4: "<I",
+            5: "<i",
+            6: "<f",
+            7: "<?",
+            10: "<Q",
+            11: "<q",
+            12: "<d",
+        }[vtype]
+        sz = _GGUF_SCALAR_SIZES[vtype]
+        return struct.unpack(fmt, _read_gguf_exact(handle, sz, path))[0]
+    raise LauncherError(f"model refused: unsupported GGUF value type {vtype}: {path}")
+
+
+def _read_gguf_split_metadata(path: Path) -> tuple[int, int, dict[str, Any]]:
+    """Bounded defensive GGUF header and split-metadata reader."""
+
+    if path.is_symlink() or not path.is_file():
+        raise LauncherError(f"model refused: artifact is not a regular non-symlink file: {path}")
+    try:
+        with path.open("rb") as handle:
+            magic = _read_gguf_exact(handle, 4, path)
+            if magic != b"GGUF":
+                raise LauncherError(f"model refused: invalid GGUF magic: {path}")
+            version, n_tensors, n_kv = struct.unpack("<IQQ", _read_gguf_exact(handle, 20, path))
+            if n_kv > _GGUF_MAX_KV:
+                raise LauncherError(f"model refused: excessive GGUF metadata count: {path}")
+            split_kv: dict[str, Any] = {}
+            for _ in range(n_kv):
+                key = _read_gguf_str(handle, path)
+                vtype = struct.unpack("<I", _read_gguf_exact(handle, 4, path))[0]
+                val = _read_gguf_val(handle, vtype, path)
+                if key in {"split.no", "split.count", "split.tensors.count"}:
+                    split_kv[key] = val
+            return version, n_tensors, split_kv
+    except OSError as error:
+        raise LauncherError(f"model refused: cannot inspect GGUF metadata: {error}") from error
+
+
+def _expected_llama_split_paths(first_path: Path, split_count: int) -> list[Path]:
+    """Replicate llama.cpp llama_split_prefix/llama_split_path shard discovery."""
+
+    expected_suffix = f"-00001-of-{split_count:05d}.gguf"
+    name = first_path.name
+    if not name.endswith(expected_suffix) or len(name) <= len(expected_suffix):
+        raise LauncherError(
+            f"model refused: split launch artifact does not match llama.cpp pattern "
+            f"*{expected_suffix}: {first_path}"
+        )
+    prefix = name[: -len(expected_suffix)]
+    return [
+        first_path.parent / f"{prefix}-{idx:05d}-of-{split_count:05d}.gguf"
+        for idx in range(1, split_count + 1)
+    ]
+
+
+def verify_model_inventory(profile: Qwen36Profile) -> None:
+    """Verify single-file or complete split-shard GGUF inventory before startup."""
+
+    _, first_tensors, first_kv = _read_gguf_split_metadata(profile.model)
+    has_split = any(
+        key in first_kv for key in ("split.count", "split.no", "split.tensors.count")
+    )
+    if not has_split:
+        if len(profile.shards) > 1 or (
+            len(profile.shards) == 1 and profile.shards[0].artifact_path != profile.model
+        ):
+            raise LauncherError(
+                f"{profile.identity} model refused: split shards declared for single-file GGUF"
+            )
+        verify_gguf_inventory(
+            profile.model,
+            expected_size_bytes=profile.model_size_bytes,
+            expected_sha256=profile.model_sha256,
+            expected_version=profile.gguf_version,
+        )
+        return
+
+    split_count = first_kv.get("split.count")
+    split_no = first_kv.get("split.no")
+    split_tensors_total = first_kv.get("split.tensors.count")
+    if (
+        isinstance(split_count, bool)
+        or not isinstance(split_count, int)
+        or split_count < 2
+        or isinstance(split_no, bool)
+        or split_no != 0
+        or isinstance(split_tensors_total, bool)
+        or not isinstance(split_tensors_total, int)
+        or split_tensors_total < 1
+    ):
+        raise LauncherError(
+            f"{profile.identity} model refused: invalid GGUF split metadata in {profile.model}"
+        )
+    if len(profile.shards) != split_count:
+        raise LauncherError(
+            f"{profile.identity} model refused: incomplete shard inventory "
+            f"({len(profile.shards)} declared vs split.count={split_count})"
+        )
+    expected_paths = _expected_llama_split_paths(profile.model, split_count)
+    seen_resolved: set[Path] = set()
+    tensor_sum = 0
+    for idx, (shard, expected_path) in enumerate(
+        zip(profile.shards, expected_paths, strict=True), start=1
+    ):
+        if shard.artifact_path != expected_path:
+            raise LauncherError(
+                f"{profile.identity} model refused: shard {idx} path {shard.artifact_path} "
+                f"does not match discovered split path {expected_path}"
+            )
+        verify_gguf_inventory(
+            shard.artifact_path,
+            expected_size_bytes=shard.size_bytes,
+            expected_sha256=shard.sha256,
+            expected_version=shard.gguf_version,
+        )
+        resolved = shard.artifact_path.resolve(strict=True)
+        if resolved in seen_resolved:
+            raise LauncherError(
+                f"{profile.identity} model refused: aliased duplicate shard path: {resolved}"
+            )
+        seen_resolved.add(resolved)
+        if idx == 1:
+            tensor_sum += first_tensors
+            continue
+        _, shard_tensors, shard_kv = _read_gguf_split_metadata(shard.artifact_path)
+        s_no = shard_kv.get("split.no")
+        s_count = shard_kv.get("split.count")
+        s_tensors = shard_kv.get("split.tensors.count")
+        if (
+            isinstance(s_no, bool)
+            or s_no != idx - 1
+            or isinstance(s_count, bool)
+            or s_count != split_count
+            or isinstance(s_tensors, bool)
+            or s_tensors != split_tensors_total
+        ):
+            raise LauncherError(
+                f"{profile.identity} model refused: inconsistent split metadata in "
+                f"{shard.artifact_path}"
+            )
+        tensor_sum += shard_tensors
+    if tensor_sum != split_tensors_total:
+        raise LauncherError(
+            f"{profile.identity} model refused: shard tensor count sum {tensor_sum} != "
+            f"split.tensors.count {split_tensors_total}"
+        )
+
+
+def _controlled_runtime_env() -> dict[str, str]:
+    """Return a clean subprocess environment free of loader and backend overrides."""
+
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("LD_", "GGML_"))
+    }
+
+
+def _controlled_runtime_dir(profile: Qwen36Profile) -> Path:
+    """Return the canonical runtime directory shared by executable path and cwd."""
+
+    if profile.runtime.is_symlink() or not profile.runtime.is_file():
+        raise LauncherError(
+            f"{profile.identity} runtime refused: binary is not a regular non-symlink file: "
+            f"{profile.runtime}"
+        )
+    try:
+        return profile.runtime.resolve(strict=True).parent
+    except OSError as error:
+        raise LauncherError(
+            f"{profile.identity} runtime refused: cannot resolve binary directory: {error}"
+        ) from error
+
+
+def _verify_runtime_libraries(profile: Qwen36Profile, controlled_env: dict[str, str]) -> None:
+    """Verify pinned runtime binary, closed backend/library inventory, and linker resolution."""
+
+    runtime_dir = _controlled_runtime_dir(profile)
+    if profile.runtime_sha256 is not None:
+        try:
+            with profile.runtime.open("rb") as handle:
+                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        except OSError as error:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: cannot read binary: {error}"
+            ) from error
+        if digest != profile.runtime_sha256:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: executable SHA-256 mismatch"
+            )
+
+    if not profile.runtime_libraries:
+        return
+
+    pinned_by_soname = {lib.soname: lib for lib in profile.runtime_libraries}
+    allowed_targets: dict[str, Path] = {}
+    pinned_bases: set[str] = set()
+    for lib in profile.runtime_libraries:
+        soname_path = runtime_dir / lib.soname
+        try:
+            resolved_soname = soname_path.resolve(strict=True)
+            resolved_pinned = lib.path.resolve(strict=True)
+        except OSError as error:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: missing pinned library {lib.soname}: {error}"
+            ) from error
+        if lib.path.is_symlink():
+            raise LauncherError(
+                f"{profile.identity} runtime refused: pinned library is a symlink: {lib.path}"
+            )
+        if resolved_soname != resolved_pinned:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: {lib.soname} resolved to unexpected path "
+                f"{resolved_soname}"
+            )
+        if resolved_pinned.parent != runtime_dir or not resolved_pinned.is_file():
+            raise LauncherError(
+                f"{profile.identity} runtime refused: library outside pinned bin dir: "
+                f"{resolved_pinned}"
+            )
+        base_name = lib.soname.split(".so", 1)[0]
+        pinned_bases.add(base_name)
+        for alias_name in (lib.path.name, lib.soname, f"{base_name}.so"):
+            existing_target = allowed_targets.get(alias_name)
+            if existing_target is not None and existing_target != resolved_pinned:
+                raise LauncherError(
+                    f"{profile.identity} runtime refused: conflicting alias {alias_name}"
+                )
+            allowed_targets[alias_name] = resolved_pinned
+        try:
+            with resolved_pinned.open("rb") as handle:
+                lib_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        except OSError as error:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: cannot read library {resolved_pinned}: "
+                f"{error}"
+            ) from error
+        if lib_digest != lib.sha256:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: library SHA-256 mismatch for {lib.soname}"
+            )
+
+    # Close dynamic backend and alias discovery in executable_dir / cwd (runtime_dir):
+    # ggml_backend_load_all() probes libggml-<backend>-*.so and libggml-<backend>.so here.
+    try:
+        entries = sorted(runtime_dir.iterdir(), key=lambda item: item.name)
+    except OSError as error:
+        raise LauncherError(
+            f"{profile.identity} runtime refused: cannot inspect runtime directory: {error}"
+        ) from error
+    for entry in entries:
+        name = entry.name
+        is_discoverable = name.startswith("libggml") or any(
+            name == base or name.startswith(f"{base}.so") for base in pinned_bases
+        )
+        if not is_discoverable:
+            continue
+        expected_target = allowed_targets.get(name)
+        if expected_target is None:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: unexpected discoverable library in runtime "
+                f"directory: {entry}"
+            )
+        try:
+            resolved_entry = entry.resolve(strict=True)
+        except OSError as error:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: broken library alias {entry}: {error}"
+            ) from error
+        if resolved_entry != expected_target or not resolved_entry.is_file():
+            raise LauncherError(
+                f"{profile.identity} runtime refused: library alias {entry} resolved to "
+                f"unexpected path {resolved_entry}"
+            )
+
+    try:
+        ld_trace = subprocess.run(
+            ["/lib64/ld-linux-x86-64.so.2", "--list", str(profile.runtime)],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+            env=controlled_env,
+            cwd=str(runtime_dir),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LauncherError(
+            f"{profile.identity} runtime refused: dynamic linker probe failed: {error}"
+        ) from error
+    trace_output = ld_trace.stdout + ld_trace.stderr
+    if ld_trace.returncode != 0 or "not found" in trace_output:
+        raise LauncherError(
+            f"{profile.identity} runtime refused: dynamic library resolution failed"
+        )
+    seen_project: set[str] = set()
+    for raw_line in trace_output.splitlines():
+        line = raw_line.strip()
+        if "=>" not in line:
+            continue
+        soname, _, rest = line.partition("=>")
+        soname = soname.strip()
+        target_str = rest.strip().split(" (", 1)[0].strip()
+        if not target_str:
+            continue
+        try:
+            resolved_target = Path(target_str).resolve(strict=True)
+        except OSError as error:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: unresolved dependency {target_str}: {error}"
+            ) from error
+        if soname in pinned_by_soname:
+            if resolved_target != pinned_by_soname[soname].path.resolve(strict=True):
+                raise LauncherError(
+                    f"{profile.identity} runtime refused: linker resolved {soname} to "
+                    f"unexpected library {resolved_target}"
+                )
+            seen_project.add(soname)
+        elif resolved_target.parent == runtime_dir:
+            raise LauncherError(
+                f"{profile.identity} runtime refused: unpinned project library resolved: "
+                f"{resolved_target}"
+            )
+        elif not str(resolved_target).startswith(_TRUSTED_SYSTEM_LIB_PREFIXES):
+            raise LauncherError(
+                f"{profile.identity} runtime refused: untrusted library resolution: "
+                f"{resolved_target}"
+            )
+    if seen_project != set(pinned_by_soname):
+        raise LauncherError(
+            f"{profile.identity} runtime refused: missing pinned project dependencies in linker "
+            f"resolution"
+        )
+
+
+def verify_qwen36_runtime(profile: Qwen36Profile) -> None:
+    """Verify the pinned llama.cpp build, library integrity and Vulkan device."""
+
+    controlled = profile.runtime_sha256 is not None or bool(profile.runtime_libraries)
+    env = _controlled_runtime_env() if controlled else None
+    cwd = str(_controlled_runtime_dir(profile)) if controlled else None
+    if controlled:
+        assert env is not None
+        _verify_runtime_libraries(profile, env)
     try:
         version = subprocess.run(
             [str(profile.runtime), "--version"],
@@ -1443,6 +1841,8 @@ def verify_qwen36_runtime(profile: Qwen36Profile) -> None:
             check=False,
             text=True,
             timeout=10,
+            env=env,
+            cwd=cwd,
         )
         devices = subprocess.run(
             [str(profile.runtime), "--list-devices"],
@@ -1450,6 +1850,8 @@ def verify_qwen36_runtime(profile: Qwen36Profile) -> None:
             check=False,
             text=True,
             timeout=10,
+            env=env,
+            cwd=cwd,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise LauncherError(f"QWEN36 runtime refused: metadata probe failed: {error}") from error
@@ -1548,6 +1950,22 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 @dataclass(frozen=True, slots=True)
+class GgufShard:
+    index: int
+    artifact_path: Path
+    size_bytes: int
+    sha256: str
+    gguf_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeLibrary:
+    soname: str
+    path: Path
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class Qwen36Profile:
     name: str
     identity: str
@@ -1570,6 +1988,10 @@ class Qwen36Profile:
     provider: str
     api: str
     arguments: tuple[str, ...]
+    shards: tuple[GgufShard, ...] = ()
+    runtime_sha256: str | None = None
+    runtime_libraries: tuple[RuntimeLibrary, ...] = ()
+    max_output_tokens: int | None = None
 
     def endpoint(self) -> str:
         return f"http://{self.host}:{self.port}{self.api_path}"
@@ -1586,14 +2008,115 @@ class Qwen36Profile:
         }
 
 
-def qwen36_profile() -> Qwen36Profile:
-    """Read the deployed GENERAL route using the existing Pi manifest projection."""
+def _parse_shards(model: dict[str, Any], artifact: Path) -> tuple[GgufShard, ...]:
+    raw_shards = model.get("shards")
+    if raw_shards is None:
+        return ()
+    if not isinstance(raw_shards, list) or not raw_shards:
+        raise ValueError("split model requires a nonempty shards inventory")
+    parsed: list[GgufShard] = []
+    seen_paths: set[Path] = set()
+    for expected_idx, item in enumerate(raw_shards, start=1):
+        if not isinstance(item, dict):
+            raise ValueError("invalid shard entry")
+        idx = item["index"]
+        spath = Path(item["artifact_path"])
+        ssize = item["size_bytes"]
+        ssha = item["sha256"]
+        sver = item["gguf_version"]
+        if (
+            isinstance(idx, bool)
+            or not isinstance(idx, int)
+            or idx != expected_idx
+            or not spath.is_absolute()
+            or spath in seen_paths
+            or isinstance(ssize, bool)
+            or not isinstance(ssize, int)
+            or ssize <= 0
+            or not re.fullmatch(r"[a-f0-9]{64}", str(ssha))
+            or isinstance(sver, bool)
+            or not isinstance(sver, int)
+            or sver < 1
+        ):
+            raise ValueError("inconsistent or invalid shard metadata")
+        seen_paths.add(spath)
+        parsed.append(GgufShard(idx, spath, ssize, ssha, sver))
+    first = parsed[0]
+    if (
+        first.artifact_path != artifact
+        or first.size_bytes != model["size_bytes"]
+        or first.sha256 != model["sha256"]
+        or first.gguf_version != model["gguf_version"]
+    ):
+        raise ValueError("first shard does not match primary model artifact")
+    return tuple(parsed)
+
+
+def _parse_runtime_libraries(
+    runtime: dict[str, Any],
+    binary: Path,
+    *,
+    required: bool,
+) -> tuple[RuntimeLibrary, ...]:
+    raw_libs = runtime.get("libraries")
+    if raw_libs is None:
+        if required:
+            raise ValueError("candidate runtime requires pinned libraries")
+        return ()
+    if not isinstance(raw_libs, dict) or not raw_libs:
+        raise ValueError("runtime libraries must be a nonempty mapping")
+    parsed: list[RuntimeLibrary] = []
+    for soname, meta in raw_libs.items():
+        if not isinstance(soname, str) or not soname or "/" in soname or not isinstance(meta, dict):
+            raise ValueError("invalid runtime library entry")
+        lpath = Path(meta["path"])
+        lsha = meta["sha256"]
+        if (
+            not lpath.is_absolute()
+            or lpath.parent != binary.parent
+            or not re.fullmatch(r"[a-f0-9]{64}", str(lsha))
+        ):
+            raise ValueError("invalid runtime library path or sha256")
+        parsed.append(RuntimeLibrary(soname, lpath, lsha))
+    return tuple(parsed)
+
+
+def _parse_strict_argv(arguments: tuple[str, ...]) -> tuple[dict[str, str], int]:
+    """Parse llama-server argv sequentially without reordering flags around --jinja."""
+
+    flags: dict[str, str] = {}
+    jinja_count = 0
+    idx = 0
+    while idx < len(arguments):
+        token = arguments[idx]
+        if token == "--jinja":
+            jinja_count += 1
+            idx += 1
+            continue
+        if not token.startswith("-"):
+            raise ValueError(f"runtime arguments: unexpected positional argument: {token}")
+        if idx + 1 >= len(arguments):
+            raise ValueError(f"runtime arguments: option missing value: {token}")
+        value = arguments[idx + 1]
+        if value == "--jinja" or value.startswith("-"):
+            raise ValueError(f"runtime arguments: option {token} has malformed value {value}")
+        if token in flags:
+            raise ValueError(f"runtime arguments: duplicate option: {token}")
+        flags[token] = value
+        idx += 2
+    return flags, jinja_count
+
+
+def _qwen36_profile_from_manifest(
+    manifest: dict[str, Any], profile_name: str | None = None
+) -> Qwen36Profile:
+    """Build and validate a Qwen profile from one parsed manifest snapshot."""
     try:
-        manifest = json.loads((ROOT / "llm-manifest.json").read_bytes())
         pi = manifest["clients"]["pi"]
-        name = pi["role_profiles"]["GENERAL"]
-        if manifest["schema_version"] != 2 or pi["local_profiles"] != [name]:
+        active_name = pi["role_profiles"]["GENERAL"]
+        if manifest["schema_version"] != 2 or pi["local_profiles"] != [active_name]:
             raise ValueError("unsupported local manifest projection")
+        name = active_name if profile_name is None else profile_name
         profile = manifest["runtime_profiles"][name]
         model = manifest["models"][profile["model_ref"]]
         runtime, endpoint, layers = (
@@ -1602,6 +2125,32 @@ def qwen36_profile() -> Qwen36Profile:
             profile["context_layers"],
         )
         artifact, binary = Path(model["artifact_path"]), Path(runtime["binary"])
+        is_candidate = profile["legacy_identity"] != "QWEN36"
+        runtime_sha256 = runtime.get("sha256")
+        if runtime_sha256 is not None and not re.fullmatch(r"[a-f0-9]{64}", str(runtime_sha256)):
+            raise ValueError("invalid runtime sha256")
+        if is_candidate and runtime_sha256 is None:
+            raise ValueError("candidate runtime requires pinned sha256")
+        runtime_libraries = _parse_runtime_libraries(runtime, binary, required=is_candidate)
+        shards = _parse_shards(model, artifact)
+        max_output_tokens = profile.get("max_output_tokens")
+        if max_output_tokens is not None:
+            if (
+                isinstance(max_output_tokens, bool)
+                or not isinstance(max_output_tokens, int)
+                or max_output_tokens <= 0
+                or max_output_tokens >= layers["slot_ctx"]
+            ):
+                raise ValueError("invalid max_output_tokens budget")
+        elif is_candidate:
+            raise ValueError("candidate profile requires explicit max_output_tokens")
+        if is_candidate and (
+            layers["runtime_ctx"] != 131072
+            or layers["slot_ctx"] != 131072
+            or layers["client_effective_ctx"] != 131072
+            or max_output_tokens != 8192
+        ):
+            raise ValueError("candidate context budget does not match qualified 131072/8192 contract")
         if (
             endpoint["host"] != "127.0.0.1"
             or endpoint["path"] != "/v1"
@@ -1637,19 +2186,31 @@ def qwen36_profile() -> Qwen36Profile:
             "--parallel": "1",
             "--reasoning": "off",
         }
-        if arguments.count("--jinja") != 1:
+        flags, jinja_count = _parse_strict_argv(arguments)
+        if jinja_count != 1:
             raise ValueError("runtime requires the deployed Jinja template mode")
-        pairs = iter(arg for arg in arguments if arg != "--jinja")
-        supplied = list(zip(pairs, pairs, strict=True))
-        flags = dict(supplied)
+        base_keys = expected.keys() | {"-ngl", "-b", "-ub", "-fa"}
+        mtp_keys = {"--spec-type", "--spec-draft-n-max"}
+        has_any_mtp = bool(flags.keys() & mtp_keys)
+        if is_candidate:
+            require_mtp = True
+        else:
+            require_mtp = has_any_mtp
+        allowed_keys = base_keys | (mtp_keys if require_mtp else set())
         if (
-            len(supplied) != len(flags)
-            or flags.keys() != expected.keys() | {"-ngl", "-b", "-ub", "-fa"}
+            flags.keys() != allowed_keys
             or any(flags.get(option) != value for option, value in expected.items())
             or any(
                 not re.fullmatch(r"[1-9][0-9]*", flags[option]) for option in ("-ngl", "-b", "-ub")
             )
             or flags["-fa"] != "on"
+            or (
+                require_mtp
+                and (
+                    flags.get("--spec-type") != "draft-mtp"
+                    or flags.get("--spec-draft-n-max") != "2"
+                )
+            )
         ):
             raise ValueError("runtime arguments do not match the deployed profile")
         return Qwen36Profile(
@@ -1674,9 +2235,24 @@ def qwen36_profile() -> Qwen36Profile:
             pi["provider"],
             pi["api"],
             arguments,
+            shards=shards,
+            runtime_sha256=runtime_sha256,
+            runtime_libraries=runtime_libraries,
+            max_output_tokens=max_output_tokens,
         )
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
         raise LauncherError(f"Qwen manifest refused: {error}") from error
+
+
+def qwen36_profile(profile_name: str | None = None) -> Qwen36Profile:
+    """Read the deployed GENERAL or named candidate route from llm-manifest.json."""
+    try:
+        manifest = json.loads((ROOT / "llm-manifest.json").read_bytes())
+    except (OSError, ValueError) as error:
+        raise LauncherError(f"Qwen manifest refused: {error}") from error
+    if not isinstance(manifest, dict):
+        raise LauncherError("Qwen manifest refused: manifest root must be an object")
+    return _qwen36_profile_from_manifest(manifest, profile_name)
 
 
 def is_qwen36_process(pid: int, profile: Qwen36Profile) -> bool:
@@ -1690,8 +2266,34 @@ def is_qwen36_process(pid: int, profile: Qwen36Profile) -> bool:
         return False
 
 
+def _qwen36_model_identity_ok(profile: Qwen36Profile) -> bool:
+    """Verify unambiguous single-model identity via GET /v1/models."""
+    connection = HTTPConnection(profile.host, profile.port, timeout=HEALTH_REQUEST_TIMEOUT_SECONDS)
+    try:
+        connection.request(
+            "GET",
+            f"{profile.api_path}/models",
+            headers={"Accept": "application/json"},
+        )
+        with connection.getresponse() as response:
+            if response.status != HTTPStatus.OK:
+                return False
+            raw = response.read(16385)
+        value = json.loads(raw) if len(raw) <= 16384 else None
+    except OSError, HTTPException, UnicodeError, ValueError:
+        return False
+    finally:
+        connection.close()
+    if not isinstance(value, dict):
+        return False
+    data = value.get("data")
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        return False
+    return data[0].get("id") == str(profile.model)
+
+
 def _qwen36_health_ok(profile: Qwen36Profile) -> bool:
-    """Read only the exact local health endpoint, without configured proxies."""
+    """Read only the exact local health endpoint; candidates also verify /v1/models."""
     connection = HTTPConnection(profile.host, profile.port, timeout=HEALTH_REQUEST_TIMEOUT_SECONDS)
     try:
         connection.request("GET", "/health", headers={"Accept": "application/json"})
@@ -1704,7 +2306,11 @@ def _qwen36_health_ok(profile: Qwen36Profile) -> bool:
         return False
     finally:
         connection.close()
-    return isinstance(value, dict) and value.get("status") == "ok"
+    if not (isinstance(value, dict) and value.get("status") == "ok"):
+        return False
+    if profile.identity == "QWEN36":
+        return True
+    return _qwen36_model_identity_ok(profile)
 
 
 def _qwen36_state(profile: Qwen36Profile) -> PortState:
@@ -1739,18 +2345,18 @@ def _qwen36_owner(profile: Qwen36Profile, state: PortState) -> tuple[int, int]:
 
 
 def _start_qwen36(profile: Qwen36Profile) -> tuple[int, int, str]:
-    verify_gguf_inventory(
-        profile.model,
-        expected_size_bytes=profile.model_size_bytes,
-        expected_sha256=profile.model_sha256,
-        expected_version=profile.gguf_version,
-    )
+    verify_model_inventory(profile)
     verify_qwen36_runtime(profile)
     state = _qwen36_state(profile)
     if state.listening:
         return (*_qwen36_owner(profile, state), "BORROWED")
     log = _state_log_path().with_name("qwen36.log")
     log.parent.mkdir(parents=True, exist_ok=True)
+    controlled = profile.runtime_sha256 is not None or bool(profile.runtime_libraries)
+    popen_kwargs: dict[str, Any] = {}
+    if controlled:
+        popen_kwargs["env"] = _controlled_runtime_env()
+        popen_kwargs["cwd"] = str(_controlled_runtime_dir(profile))
     with log.open("ab") as handle:
         process = subprocess.Popen(
             profile.command(),
@@ -1759,6 +2365,7 @@ def _start_qwen36(profile: Qwen36Profile) -> tuple[int, int, str]:
             stderr=subprocess.STDOUT,
             start_new_session=True,
             close_fds=True,
+            **popen_kwargs,
         )
     try:
         started_ticks = process_start_ticks(process.pid)
@@ -1781,9 +2388,41 @@ def _interrupt_qwen36_start(_signum: int, _frame: object) -> None:
     raise LauncherError("Qwen runtime startup interrupted")
 
 
+def _profile_by_identity(expected_identity: str) -> Qwen36Profile:
+    try:
+        manifest = json.loads((ROOT / "llm-manifest.json").read_bytes())
+        profiles = manifest["runtime_profiles"]
+        matches = [
+            name
+            for name, entry in profiles.items()
+            if isinstance(entry, dict) and entry.get("legacy_identity") == expected_identity
+        ]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise LauncherError(f"Qwen manifest refused: {error}") from error
+    if len(matches) != 1:
+        raise LauncherError(
+            f"Qwen runtime refused: expected unique profile for identity {expected_identity}, "
+            f"found {len(matches)}"
+        )
+    return _qwen36_profile_from_manifest(manifest, matches[0])
+
+
+def _qwen36_owned_process_match(profile: Qwen36Profile, state: PortState) -> tuple[int, int] | None:
+    """Verify process ownership without requiring HTTP readiness (used for safe stop)."""
+    if not state.listening:
+        return None
+    if len(state.pids) != 1 or state.addresses != (f"{profile.host}:{profile.port}",):
+        return None
+    pid = state.pids[0]
+    ticks = process_start_ticks(pid)
+    if ticks is None or not is_qwen36_process(pid, profile):
+        return None
+    return pid, ticks
+
+
 def _qwen36_machine(args: argparse.Namespace) -> None:
-    profile = qwen36_profile()
     if args.command in {"project-profile", "switch-json"}:
+        profile = qwen36_profile(args.profile)
         if args.profile != profile.name or any(
             value is not None
             for value in (args.expected_profile, args.expected_pid, args.expected_start_ticks)
@@ -1797,6 +2436,7 @@ def _qwen36_machine(args: argparse.Namespace) -> None:
                         "destination": profile.destination(),
                         "runtime_ctx": profile.runtime_ctx,
                         "client_effective_ctx": profile.client_ctx,
+                        "max_output_tokens": profile.max_output_tokens,
                     },
                     sort_keys=True,
                 )
@@ -1811,14 +2451,15 @@ def _qwen36_machine(args: argparse.Namespace) -> None:
         fields = {"operation": "switch", "ownership": ownership, "endpoint": profile.endpoint()}
     else:
         pid, ticks = args.expected_pid, args.expected_start_ticks
-        if args.profile or args.expected_profile != profile.identity or not pid or not ticks:
+        if args.profile or not args.expected_profile or not pid or not ticks:
             raise LauncherError("Qwen runtime requires its exact profile, PID and start time")
+        profile = _profile_by_identity(args.expected_profile)
         if pid < 1 or ticks < 1:
             raise LauncherError("Qwen runtime requires a positive PID and start time")
         with lifecycle_lock():
             state = _qwen36_state(profile)
-            owner = _qwen36_owner(profile, state) if state.listening else None
             if args.command == "verify-json":
+                owner = _qwen36_owner(profile, state) if state.listening else None
                 if owner != (pid, ticks):
                     raise LauncherError("Qwen runtime verification refused: receipt is stale")
                 fields = {
@@ -1827,6 +2468,7 @@ def _qwen36_machine(args: argparse.Namespace) -> None:
                     "endpoint": profile.endpoint(),
                 }
             else:
+                owner = _qwen36_owned_process_match(profile, state)
                 fields = {"operation": "stop_owned", "result": "NOT_OWNED_OR_REPLACED"}
                 if owner == (pid, ticks):
                     _signal_verified_process(

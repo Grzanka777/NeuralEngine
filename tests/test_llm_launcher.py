@@ -1529,7 +1529,20 @@ def test_qwen_start_borrow_verify_and_owned_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import json
+    from hashlib import sha256
     from types import SimpleNamespace
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    model_path = tmp_path / "qwen36-fixture.gguf"
+    model_bytes = _make_gguf_bytes(4, {})
+    model_path.write_bytes(model_bytes)
+    model_entry = manifest["models"]["qwen36-q6"]
+    model_entry["artifact_path"] = str(model_path)
+    model_entry["size_bytes"] = len(model_bytes)
+    model_entry["sha256"] = sha256(model_bytes).hexdigest()
+    model_entry["gguf_version"] = 3
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
 
     profile = launcher.qwen36_profile()
     listener = launcher.PortState(True, (123,), (f"{profile.host}:{profile.port}",))
@@ -1548,7 +1561,6 @@ def test_qwen_start_borrow_verify_and_owned_cleanup(
         signals.append((pid, expected_start_ticks))
         state = launcher.PortState(False)
 
-    monkeypatch.setattr(launcher, "verify_gguf_inventory", lambda *args, **kwargs: None)
     monkeypatch.setattr(launcher, "verify_qwen36_runtime", lambda _: None)
     monkeypatch.setattr(launcher, "_qwen36_state", lambda _: state)
     monkeypatch.setattr(launcher, "process_start_ticks", lambda pid: 456 if pid == 123 else None)
@@ -1594,3 +1606,683 @@ def test_qwen_gguf_integrity_validates_exact_bytes(tmp_path: Path) -> None:
     gguf.write_bytes(accepted[:-1] + b"x")
     with pytest.raises(launcher.LauncherError, match="SHA-256 mismatch"):
         launcher.verify_gguf_inventory(gguf, **inventory)
+
+
+def _make_gguf_bytes(n_tensors: int, kv: dict[str, int]) -> bytes:
+    import struct
+
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, n_tensors, len(kv))
+    for key, val in kv.items():
+        kb = key.encode("utf-8")
+        buf += struct.pack("<Q", len(kb)) + kb + struct.pack("<II", 4, val)
+    return bytes(buf)
+
+
+def test_qwen4_candidate_manifest_valid_and_inactive() -> None:
+    import json
+
+    active = launcher.qwen36_profile()
+    assert active.name == "current-qwen36"
+    assert active.runtime_ctx == active.client_ctx == 32768
+    assert active.max_output_tokens is None
+
+    candidate = launcher.qwen36_profile("qwen4-primary")
+    assert candidate.name == "qwen4-primary"
+    assert candidate.identity == "QWEN4"
+    assert candidate.runtime_ctx == candidate.client_ctx == 131072
+    assert candidate.max_output_tokens == 8192
+    assert len(candidate.shards) == 2
+    assert candidate.runtime_sha256 is not None
+    assert len(candidate.runtime_libraries) == 8
+    assert candidate.command() == (
+        "/home/grzanka/build/llama-b12981/build/bin/llama-server",
+        "-m",
+        "/models/gguf/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "-dev",
+        "Vulkan0",
+        "-ngl",
+        "99",
+        "-c",
+        "131072",
+        "-b",
+        "1024",
+        "-ub",
+        "512",
+        "-fa",
+        "on",
+        "--jinja",
+        "--parallel",
+        "1",
+        "--reasoning",
+        "off",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "2",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18086",
+    )
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    assert manifest["roles"]["LOCAL_GENERAL"]["current_deployment_profile"] == "current-qwen36"
+    assert manifest["clients"]["pi"]["role_profiles"]["GENERAL"] == "current-qwen36"
+    assert manifest["clients"]["pi"]["local_profiles"] == ["current-qwen36"]
+
+
+def test_qwen4_split_shard_verification(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from hashlib import sha256
+
+    s1 = tmp_path / "m-00001-of-00002.gguf"
+    s2 = tmp_path / "m-00002-of-00002.gguf"
+    b1 = _make_gguf_bytes(911, {"split.no": 0, "split.count": 2, "split.tensors.count": 912})
+    b2 = _make_gguf_bytes(1, {"split.no": 1, "split.count": 2, "split.tensors.count": 912})
+    s1.write_bytes(b1)
+    s2.write_bytes(b2)
+
+    base = launcher.qwen36_profile("qwen4-primary")
+    shards = (
+        launcher.GgufShard(1, s1, len(b1), sha256(b1).hexdigest(), 3),
+        launcher.GgufShard(2, s2, len(b2), sha256(b2).hexdigest(), 3),
+    )
+    prof = replace(
+        base,
+        model=s1,
+        model_size_bytes=len(b1),
+        model_sha256=shards[0].sha256,
+        shards=shards,
+    )
+    launcher.verify_model_inventory(prof)
+
+    # Genuine single-file GGUF preserves legacy path
+    single = tmp_path / "single.gguf"
+    bs = _make_gguf_bytes(10, {})
+    single.write_bytes(bs)
+    single_prof = replace(
+        launcher.qwen36_profile(),
+        model=single,
+        model_size_bytes=len(bs),
+        model_sha256=sha256(bs).hexdigest(),
+        shards=(),
+    )
+    launcher.verify_model_inventory(single_prof)
+
+    # Omitted / empty / first-shard-only inventory fails for split GGUF
+    with pytest.raises(launcher.LauncherError, match="incomplete shard inventory"):
+        launcher.verify_model_inventory(replace(prof, shards=()))
+    with pytest.raises(launcher.LauncherError, match="incomplete shard inventory"):
+        launcher.verify_model_inventory(replace(prof, shards=(shards[0],)))
+
+    # Mismatched discovered shard filename fails
+    wrong_s2 = tmp_path / "other-00002-of-00002.gguf"
+    wrong_s2.write_bytes(b2)
+    wrong_shards = (shards[0], launcher.GgufShard(2, wrong_s2, len(b2), sha256(b2).hexdigest(), 3))
+    with pytest.raises(launcher.LauncherError, match="discovered split path"):
+        launcher.verify_model_inventory(replace(prof, shards=wrong_shards))
+
+    # Inconsistent split metadata in second shard fails
+    bad_b2 = _make_gguf_bytes(1, {"split.no": 1, "split.count": 3, "split.tensors.count": 912})
+    s2.write_bytes(bad_b2)
+    bad_shards = (shards[0], launcher.GgufShard(2, s2, len(bad_b2), sha256(bad_b2).hexdigest(), 3))
+    with pytest.raises(launcher.LauncherError, match="inconsistent split metadata"):
+        launcher.verify_model_inventory(replace(prof, shards=bad_shards))
+
+    # Missing second shard fails
+    s2.unlink()
+    with pytest.raises(launcher.LauncherError, match="regular non-symlink file"):
+        launcher.verify_model_inventory(prof)
+
+    # Wrong second shard hash fails
+    s2.write_bytes(b2[:-1] + b"X")
+    with pytest.raises(launcher.LauncherError, match="SHA-256 mismatch"):
+        launcher.verify_model_inventory(prof)
+
+
+def test_qwen4_duplicate_or_inconsistent_shards_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    shards = manifest["models"]["qwen4-ud-q4-k-xl"]["shards"]
+
+    # Duplicate path
+    bad_manifest = json.loads(json.dumps(manifest))
+    bad_manifest["models"]["qwen4-ud-q4-k-xl"]["shards"][1]["artifact_path"] = shards[0][
+        "artifact_path"
+    ]
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(bad_manifest))
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    with pytest.raises(launcher.LauncherError, match="shard"):
+        launcher.qwen36_profile("qwen4-primary")
+
+    # Inconsistent index
+    bad_manifest2 = json.loads(json.dumps(manifest))
+    bad_manifest2["models"]["qwen4-ud-q4-k-xl"]["shards"][1]["index"] = 3
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(bad_manifest2))
+    with pytest.raises(launcher.LauncherError, match="shard"):
+        launcher.qwen36_profile("qwen4-primary")
+
+    # Null shards entry in manifest
+    bad_manifest3 = json.loads(json.dumps(manifest))
+    bad_manifest3["models"]["qwen4-ud-q4-k-xl"]["shards"] = None
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(bad_manifest3))
+    prof_null = launcher.qwen36_profile("qwen4-primary")
+    assert prof_null.shards == ()
+
+    # Orphan split.tensors.count without split.count/split.no is still treated as split & rejected
+    orphan_split = tmp_path / "orphan-00001-of-00002.gguf"
+    orphan_bytes = _make_gguf_bytes(4, {"split.tensors.count": 4})
+    orphan_split.write_bytes(orphan_bytes)
+    from dataclasses import replace
+    from hashlib import sha256
+
+    orphan_prof = replace(
+        launcher.qwen36_profile("qwen4-primary"),
+        model=orphan_split,
+        model_size_bytes=len(orphan_bytes),
+        model_sha256=sha256(orphan_bytes).hexdigest(),
+        shards=(),
+    )
+    with pytest.raises(launcher.LauncherError, match="invalid GGUF split metadata"):
+        launcher.verify_model_inventory(orphan_prof)
+
+
+def test_qwen4_runtime_dependency_integrity_and_controlled_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from dataclasses import replace
+    from hashlib import sha256
+
+    rt_dir = tmp_path / "bin"
+    rt_dir.mkdir()
+    rt = rt_dir / "llama-server"
+    rt_bytes = b"#!/bin/sh\necho ok\n"
+    rt.write_bytes(rt_bytes)
+    rt_hash = sha256(rt_bytes).hexdigest()
+
+    base = launcher.qwen36_profile("qwen4-primary")
+    libs: list[Any] = []
+    ld_lines = ["\tlinux-vdso.so.1 (0x00007f00)"]
+    for lib in base.runtime_libraries:
+        target = rt_dir / lib.path.name
+        content = f"lib:{lib.soname}".encode()
+        target.write_bytes(content)
+        soname_path = rt_dir / lib.soname
+        if soname_path != target:
+            soname_path.symlink_to(target)
+        libs.append(launcher.RuntimeLibrary(lib.soname, target, sha256(content).hexdigest()))
+        ld_lines.append(f"\t{lib.soname} => {soname_path} (0x00007f00)")
+    sys_lib_dir = tmp_path / "sys_lib"
+    sys_lib_dir.mkdir()
+    sys_libc = sys_lib_dir / "libc.so.6"
+    sys_libc.write_bytes(b"libc")
+    monkeypatch.setattr(launcher, "_TRUSTED_SYSTEM_LIB_PREFIXES", (f"{sys_lib_dir.resolve()}/",))
+    ld_lines.append(f"\tlibc.so.6 => {sys_libc} (0x00007f00)")
+    ld_output = "\n".join(ld_lines)
+
+    prof = replace(base, runtime=rt, runtime_sha256=rt_hash, runtime_libraries=tuple(libs))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/evil")
+    monkeypatch.setenv("LD_PRELOAD", "/tmp/evil.so")
+    monkeypatch.setenv("GGML_BACKEND_DIR", "/tmp/evil_backend")
+
+    seen_calls: list[tuple[list[str], str | None, dict[str, str] | None]] = []
+
+    def probe(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        env = options.get("env")
+        cwd = options.get("cwd")
+        seen_calls.append(
+            (
+                command,
+                cwd if isinstance(cwd, str) else None,
+                env if isinstance(env, dict) else None,
+            )
+        )
+        if command[0] == "/lib64/ld-linux-x86-64.so.2":
+            return subprocess.CompletedProcess(command, 0, ld_output, "")
+        ver = (
+            f"version: {prof.runtime_version} "
+            f"(build {prof.runtime_build_number}, commit {prof.runtime_commit})"
+        )
+        out = ver if command[1] == "--version" else f"{prof.device}: {prof.device_name}"
+        return subprocess.CompletedProcess(command, 0, out, "")
+
+    monkeypatch.setattr(launcher.subprocess, "run", probe)
+    launcher.verify_qwen36_runtime(prof)
+
+    assert len(seen_calls) == 3
+    for _cmd, cwd, env in seen_calls:
+        assert cwd == str(rt_dir.resolve())
+        assert env is not None
+        assert "LD_LIBRARY_PATH" not in env
+        assert "LD_PRELOAD" not in env
+        assert "GGML_BACKEND_DIR" not in env
+
+    # Incorrect runtime binary hash fails BEFORE any probe execution
+    seen_calls.clear()
+    with pytest.raises(launcher.LauncherError, match="executable SHA-256 mismatch"):
+        launcher.verify_qwen36_runtime(replace(prof, runtime_sha256="0" * 64))
+    assert seen_calls == []
+
+    # Incorrect library hash fails BEFORE --version / --list-devices
+    bad_libs = (replace(libs[0], sha256="0" * 64), *libs[1:])
+    with pytest.raises(launcher.LauncherError, match="library SHA-256 mismatch"):
+        launcher.verify_qwen36_runtime(replace(prof, runtime_libraries=bad_libs))
+    assert seen_calls == []
+
+    # Missing library fails BEFORE --version / --list-devices
+    (rt_dir / libs[0].path.name).unlink()
+    with pytest.raises(launcher.LauncherError, match="missing pinned library"):
+        launcher.verify_qwen36_runtime(prof)
+    assert seen_calls == []
+
+    # Unexpected resolved library in linker output (e.g., unintended cwd resolution) fails
+    (rt_dir / libs[0].path.name).write_bytes(f"lib:{libs[0].soname}".encode())
+    evil_dir = tmp_path / "cwd_evil"
+    evil_dir.mkdir()
+    evil_lib = evil_dir / libs[0].path.name
+    evil_lib.write_bytes(b"evil")
+    bad_ld_output = ld_output.replace(str(rt_dir / libs[0].soname), str(evil_lib))
+
+    def probe_evil(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "/lib64/ld-linux-x86-64.so.2":
+            return subprocess.CompletedProcess(command, 0, bad_ld_output, "")
+        raise AssertionError("probe should not execute after linker resolution failure")
+
+    monkeypatch.setattr(launcher.subprocess, "run", probe_evil)
+    with pytest.raises(launcher.LauncherError, match="unexpected library"):
+        launcher.verify_qwen36_runtime(prof)
+
+    # Valid unversioned .so aliases and unrelated sibling bench impl pass closed-inventory check
+    monkeypatch.setattr(launcher.subprocess, "run", probe)
+    for lib in libs:
+        unversioned = rt_dir / f"{lib.soname.split('.so', 1)[0]}.so"
+        if not unversioned.exists() and not unversioned.is_symlink():
+            unversioned.symlink_to(rt_dir / lib.soname)
+    (rt_dir / "libllama-bench-impl.so").write_bytes(b"bench")
+    launcher.verify_qwen36_runtime(prof)
+
+    # Unexpected discoverable backend library in runtime dir fails BEFORE any probe
+    seen_calls.clear()
+    rogue_backend = rt_dir / "libggml-cuda.so"
+    rogue_backend.write_bytes(b"rogue")
+    with pytest.raises(launcher.LauncherError, match="unexpected discoverable library"):
+        launcher.verify_qwen36_runtime(prof)
+    assert seen_calls == []
+    rogue_backend.unlink()
+
+    # Scored variant backend plugin pattern libggml-<backend>-*.so fails BEFORE any probe
+    rogue_variant = rt_dir / "libggml-cpu-zen4.so"
+    rogue_variant.write_bytes(b"rogue")
+    with pytest.raises(launcher.LauncherError, match="unexpected discoverable library"):
+        launcher.verify_qwen36_runtime(prof)
+    assert seen_calls == []
+    rogue_variant.unlink()
+
+    # Tampered unversioned backend .so alias (repointed symlink or replacement file) fails
+    vulkan_alias = rt_dir / "libggml-vulkan.so"
+    vulkan_alias.unlink()
+    vulkan_alias.symlink_to(evil_lib)
+    with pytest.raises(launcher.LauncherError, match="unexpected path"):
+        launcher.verify_qwen36_runtime(prof)
+    assert seen_calls == []
+    vulkan_alias.unlink()
+    vulkan_alias.symlink_to(rt_dir / "libggml-vulkan.so.1")
+
+    # Broken backend symlink alias fails BEFORE any probe
+    cpu_alias = rt_dir / "libggml-cpu.so"
+    cpu_alias.unlink()
+    cpu_alias.symlink_to(rt_dir / "missing.so")
+    with pytest.raises(launcher.LauncherError, match="broken library alias"):
+        launcher.verify_qwen36_runtime(prof)
+    assert seen_calls == []
+
+
+def test_qwen3_profile_identity_unambiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    # Zero matches
+    with pytest.raises(launcher.LauncherError, match="expected unique profile"):
+        launcher._profile_by_identity("NONEXISTENT")
+
+    # Duplicate identity involving active profile must fail rather than prefer active
+    dup = json.loads(json.dumps(manifest))
+    dup["runtime_profiles"]["qwen4-primary"]["legacy_identity"] = "QWEN36"
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(dup))
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    with pytest.raises(launcher.LauncherError, match="found 2"):
+        launcher._profile_by_identity("QWEN36")
+
+
+def test_qwen_profile_by_identity_uses_single_manifest_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    manifest_path = tmp_path / "llm-manifest.json"
+    manifest_bytes = (launcher.ROOT / "llm-manifest.json").read_bytes()
+    manifest_path.write_bytes(manifest_bytes)
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+
+    original_read_bytes = Path.read_bytes
+    reads = 0
+
+    def single_snapshot_read(self: Path) -> bytes:
+        nonlocal reads
+        if self == manifest_path:
+            reads += 1
+            if reads > 1:
+                raise AssertionError("manifest must not be reread during _profile_by_identity")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", single_snapshot_read)
+    profile = launcher._profile_by_identity("QWEN4")
+    assert reads == 1
+    assert profile.name == "qwen4-primary"
+    assert profile.identity == "QWEN4"
+    assert (
+        json.loads(manifest_bytes)["runtime_profiles"]["qwen4-primary"]["legacy_identity"]
+        == "QWEN4"
+    )
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda p: p.update({"max_output_tokens": None}),
+        lambda p: p.update({"max_output_tokens": 131072}),
+        lambda p: p.update({"max_output_tokens": 4096}),
+        lambda p: p.update({"max_output_tokens": 0}),
+        lambda p: p.update({"max_output_tokens": True}),
+        lambda p: p["context_layers"].update({"client_effective_ctx": 122880}),
+        lambda p: p["context_layers"].update({"slot_ctx": 65536}),
+        lambda p: p["context_layers"].update({"runtime_ctx": 262144}),
+    ],
+)
+def test_qwen4_context_budget_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutator: object
+) -> None:
+    import json
+    from collections.abc import Callable
+    from typing import cast
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    fn = cast(Callable[[dict[str, object]], None], mutator)
+    fn(manifest["runtime_profiles"]["qwen4-primary"])
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    with pytest.raises(launcher.LauncherError, match="context budget|max_output_tokens|unsafe"):
+        launcher.qwen36_profile("qwen4-primary")
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        [],
+        ["--spec-type", "draft-mtp"],
+        ["--spec-draft-n-max", "2"],
+        ["--spec-type", "ngram-simple", "--spec-draft-n-max", "2"],
+        ["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"],
+        ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-type", "draft-mtp"],
+        ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--unexpected", "1"],
+    ],
+)
+def test_qwen4_mtp_argument_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_args: list[str]
+) -> None:
+    import json
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    base_args = [
+        arg
+        for arg in manifest["runtime_profiles"]["qwen4-primary"]["arguments"]
+        if arg not in {"--spec-type", "draft-mtp", "--spec-draft-n-max", "2"}
+    ]
+    manifest["runtime_profiles"]["qwen4-primary"]["arguments"] = base_args + bad_args
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    with pytest.raises(launcher.LauncherError, match="runtime arguments"):
+        launcher.qwen36_profile("qwen4-primary")
+
+
+def test_qwen4_malformed_jinja_ordering_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    # Place --jinja right after -m so it would masquerade as -m's value if stripped blindly
+    manifest["runtime_profiles"]["qwen4-primary"]["arguments"] = [
+        "-m",
+        "--jinja",
+        "{model_path}",
+        "-dev",
+        "{device}",
+        "-ngl",
+        "99",
+        "-c",
+        "{runtime_ctx}",
+        "-b",
+        "1024",
+        "-ub",
+        "512",
+        "-fa",
+        "on",
+        "--parallel",
+        "1",
+        "--reasoning",
+        "off",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "2",
+        "--host",
+        "{host}",
+        "--port",
+        "{port}",
+    ]
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    with pytest.raises(launcher.LauncherError, match="malformed value|runtime arguments"):
+        launcher.qwen36_profile("qwen4-primary")
+
+
+def test_qwen_project_profile_qwen4_primary(capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+    import shutil
+    import subprocess
+
+    assert launcher.main(["project-profile", "qwen4-primary"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["profile"] == "qwen4-primary"
+    assert doc["runtime_ctx"] == doc["client_effective_ctx"] == 131072
+    assert doc["max_output_tokens"] == 8192
+    assert doc["runtime_ctx"] - doc["max_output_tokens"] == 122880
+    assert doc["destination"]["model"] == "qwen4-35b-a3b-ud-q4-k-xl"
+
+    node = shutil.which("node")
+    assert node is not None
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    manifest["clients"]["pi"]["local_profiles"] = ["qwen4-primary"]
+    projection_path = launcher.ROOT / "integrations/pi/extensions/local-model-projection.ts"
+    script = (
+        f"import {{ projectLocalModels }} from {json.dumps(projection_path.as_uri())};"
+        f"const models = projectLocalModels({json.dumps(manifest)});"
+        "console.log(JSON.stringify(models));"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    projected = json.loads(proc.stdout)
+    assert len(projected) == 1
+    assert projected[0]["id"] == "qwen4-35b-a3b-ud-q4-k-xl"
+    assert projected[0]["contextWindow"] == 131072
+    assert projected[0]["maxTokens"] == 8192
+
+
+def test_qwen_loaded_model_identity_check_and_legacy_preservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    q4 = launcher.qwen36_profile("qwen4-primary")
+    q36 = launcher.qwen36_profile()
+
+    class FakeResp:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self._body = body
+
+        def read(self, _n: int) -> bytes:
+            return self._body
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class FakeConn:
+        def __init__(self, responses: dict[str, FakeResp]) -> None:
+            self._responses = responses
+            self._last = "/health"
+
+        def request(self, _method: str, path: str, **_kw: object) -> None:
+            self._last = path
+
+        def getresponse(self) -> FakeResp:
+            return self._responses[self._last]
+
+        def close(self) -> None:
+            return None
+
+    # Correct /health + single matching /v1/models -> True
+    monkeypatch.setattr(
+        launcher,
+        "HTTPConnection",
+        lambda *_a, **_kw: FakeConn(
+            {
+                "/health": FakeResp(200, b'{"status":"ok"}'),
+                "/v1/models": FakeResp(
+                    200,
+                    json.dumps({"data": [{"id": str(q4.model)}]}).encode(),
+                ),
+            }
+        ),
+    )
+    assert launcher._qwen36_health_ok(q4) is True
+
+    # Multiple conflicting model entries -> False
+    monkeypatch.setattr(
+        launcher,
+        "HTTPConnection",
+        lambda *_a, **_kw: FakeConn(
+            {
+                "/health": FakeResp(200, b'{"status":"ok"}'),
+                "/v1/models": FakeResp(
+                    200,
+                    json.dumps(
+                        {"data": [{"id": str(q4.model)}, {"id": "/other/model.gguf"}]}
+                    ).encode(),
+                ),
+            }
+        ),
+    )
+    assert launcher._qwen36_health_ok(q4) is False
+
+    # Healthy endpoint but wrong model -> False
+    monkeypatch.setattr(
+        launcher,
+        "HTTPConnection",
+        lambda *_a, **_kw: FakeConn(
+            {
+                "/health": FakeResp(200, b'{"status":"ok"}'),
+                "/v1/models": FakeResp(200, b'{"data":[{"id":"/other/model.gguf"}]}'),
+            }
+        ),
+    )
+    assert launcher._qwen36_health_ok(q4) is False
+
+    # Malformed /v1/models -> False
+    monkeypatch.setattr(
+        launcher,
+        "HTTPConnection",
+        lambda *_a, **_kw: FakeConn(
+            {
+                "/health": FakeResp(200, b'{"status":"ok"}'),
+                "/v1/models": FakeResp(200, b"not-json"),
+            }
+        ),
+    )
+    assert launcher._qwen36_health_ok(q4) is False
+
+    # Empty /v1/models data list or HTTP 500 -> False
+    for bad_models in (FakeResp(200, b'{"data":[]}'), FakeResp(500, b'{"data":[]}')):
+        monkeypatch.setattr(
+            launcher,
+            "HTTPConnection",
+            lambda *_a, _resp=bad_models, **_kw: FakeConn(
+                {
+                    "/health": FakeResp(200, b'{"status":"ok"}'),
+                    "/v1/models": _resp,
+                }
+            ),
+        )
+        assert launcher._qwen36_health_ok(q4) is False
+
+    # Legacy Qwen3.6 preserves /health-only readiness without requiring /v1/models
+    monkeypatch.setattr(
+        launcher,
+        "HTTPConnection",
+        lambda *_a, **_kw: FakeConn({"/health": FakeResp(200, b'{"status":"ok"}')}),
+    )
+    assert launcher._qwen36_health_ok(q36) is True
+
+
+def test_qwen_stop_owned_succeeds_even_when_unready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    profile = launcher.qwen36_profile("qwen4-primary")
+    listener = launcher.PortState(True, (321,), (f"{profile.host}:{profile.port}",))
+    signals: list[tuple[int, int]] = []
+
+    def stop(pid: int, _profile: object, *, expected_start_ticks: int, **_options: object) -> None:
+        signals.append((pid, expected_start_ticks))
+
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _: listener)
+    monkeypatch.setattr(launcher, "process_start_ticks", lambda pid: 654 if pid == 321 else None)
+    monkeypatch.setattr(launcher, "is_qwen36_process", lambda pid, _: pid == 321)
+    monkeypatch.setattr(launcher, "_qwen36_health_ok", lambda _: False)
+    monkeypatch.setattr(launcher, "wait_for_port_closed", lambda _: True)
+    monkeypatch.setattr(launcher, "_signal_verified_process", stop)
+
+    assert (
+        launcher.main(
+            [
+                "stop-owned-json",
+                "--expected-profile",
+                "QWEN4",
+                "--expected-pid",
+                "321",
+                "--expected-start-ticks",
+                "654",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["result"] == "STOPPED"
+    assert signals == [(321, 654)]
