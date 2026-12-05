@@ -1564,7 +1564,7 @@ def test_qwen_start_borrow_verify_and_owned_cleanup(
     (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
 
-    profile = launcher.qwen36_profile()
+    profile = launcher.qwen36_profile("current-qwen36")
     listener = launcher.PortState(True, (123,), (f"{profile.host}:{profile.port}",))
     state = launcher.PortState(False)
     starts: list[tuple[str, ...]] = []
