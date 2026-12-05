@@ -363,11 +363,11 @@ def test_general_routes_through_pinned_projection_and_preserves_guard(
     def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(command)
         if len(calls) == 1:
-            assert command == [str(tmp_path / "scripts/llm"), "project-profile", "current-qwen36"]
+            assert command == [str(tmp_path / "scripts/llm"), "project-profile", "qwen4-primary"]
             return subprocess.CompletedProcess(
                 command,
                 0,
-                '{"destination":{"provider":"neuralengine-local","model":"qwen3.6-35b-a3b-q6"}}',
+                '{"destination":{"provider":"neuralengine-local","model":"qwen4-35b-a3b-ud-q4-k-xl"}}',
             )
         assert kwargs["env"]["NEURALENGINE_MANIFEST"] == str(tmp_path / "llm-manifest.json")
         assert "https_proxy" not in kwargs["env"]
@@ -377,7 +377,12 @@ def test_general_routes_through_pinned_projection_and_preserves_guard(
     monkeypatch.setitem(namespace["subprocess"].__dict__, "run", fake_run)
     arguments = ["--", "--offline", "--print", "--no-session", "--no-tools", "--", "ticket"]
     assert runner["_run_role"]("GENERAL", arguments, None) == 7
-    assert calls[-1][1:5] == ["--provider", "neuralengine-local", "--model", "qwen3.6-35b-a3b-q6"]
+    assert calls[-1][1:5] == [
+        "--provider",
+        "neuralengine-local",
+        "--model",
+        "qwen4-35b-a3b-ud-q4-k-xl",
+    ]
     assert "--no-extensions" in calls[-1] and "--no-mcp" in calls[-1]
     assert str(guard) in calls[-1]
     assert str(tmp_path / runner["PROVIDER_EXTENSION"]) in calls[-1]

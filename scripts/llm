@@ -970,6 +970,31 @@ def _print_status_pid(state: PortState) -> None:
         print("pid: unknown (ss did not expose the owner)")
 
 
+def _status_qwen_profiles() -> tuple[Qwen36Profile, ...]:
+    """Return active Qwen deployment profile and manual Qwen3.6 fallback, deduplicated."""
+    active = qwen36_profile()
+    fallback = qwen36_profile("current-qwen36")
+    if active.name == fallback.name:
+        return (active,)
+    return (active, fallback)
+
+
+def _match_qwen_status_profile(
+    state: PortState,
+    candidates: tuple[Qwen36Profile, ...],
+    identity_checker: Callable[[int, Qwen36Profile], bool],
+) -> Qwen36Profile | None:
+    if len(state.pids) != 1:
+        return None
+    pid = state.pids[0]
+    matches = [
+        prof
+        for prof in candidates
+        if state.addresses == (f"{prof.host}:{prof.port}",) and identity_checker(pid, prof)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def status_profiles(
     code_profile: CodeProfile = DEFAULT_CODE_PROFILE,
     general_profile: GeneralProfile = DEFAULT_PROFILE,
@@ -982,6 +1007,9 @@ def status_profiles(
     code_identity_checker: Callable[[int, CodeProfile], bool] | None = None,
     general_identity_checker: Callable[[int, GeneralProfile], bool] | None = None,
     vision_identity_checker: Callable[[int, VisionProfile], bool] | None = None,
+    qwen_profiles: tuple[Qwen36Profile, ...] | None = None,
+    qwen_health_check: Callable[[Qwen36Profile], bool] | None = None,
+    qwen_identity_checker: Callable[[int, Qwen36Profile], bool] | None = None,
 ) -> None:
     """Report supported profile state without changing any process state."""
 
@@ -989,12 +1017,32 @@ def status_profiles(
     code_state = read_port(code_profile.port)
     general_state = read_port(general_profile.port)
     vision_state = read_port(vision_profile.port)
+    qwen_candidates = qwen_profiles if qwen_profiles is not None else _status_qwen_profiles()
+    qwen_id_check = qwen_identity_checker or is_qwen36_process
+    qwen_hc = qwen_health_check or _qwen36_health_ok
 
-    profile_specs = (
+    profile_specs: list[tuple[str, Any, PortState, Callable[[Any], bool]]] = [
         ("CODE", code_profile, code_state, code_health_check or _code_health_ok),
         ("GENERAL", general_profile, general_state, general_health_check or _health_ok),
         ("VISION", vision_profile, vision_state, vision_health_check or _vision_health_ok),
-    )
+    ]
+    seen_qwen_ports: set[int] = set()
+    qwen_port_states: dict[int, PortState] = {}
+    for prof in qwen_candidates:
+        if prof.port not in seen_qwen_ports:
+            seen_qwen_ports.add(prof.port)
+            qwen_port_states[prof.port] = read_port(prof.port)
+
+    matched_qwen: Qwen36Profile | None = None
+    for port, q_state in qwen_port_states.items():
+        if not q_state.listening:
+            continue
+        port_candidates = tuple(p for p in qwen_candidates if p.port == port)
+        matched_qwen = _match_qwen_status_profile(q_state, port_candidates, qwen_id_check)
+        label = matched_qwen.identity if matched_qwen is not None else "QWEN"
+        ref_prof = matched_qwen if matched_qwen is not None else port_candidates[0]
+        profile_specs.append((label, ref_prof, q_state, qwen_hc))
+
     active_profiles = [spec for spec in profile_specs if spec[2].listening]
 
     if len(active_profiles) > 1:
@@ -1020,6 +1068,18 @@ def status_profiles(
         return
 
     profile_name, profile, state, health_check = active_profiles[0]
+    if isinstance(profile, Qwen36Profile):
+        identifiable = matched_qwen is not None
+        print(f"profile: {matched_qwen.identity if matched_qwen is not None else 'unknown'}")
+        if matched_qwen is not None:
+            print(f"deployment profile: {matched_qwen.name}")
+        print(f"active port: {profile.port}")
+        print(f"port {profile.port}: listening")
+        health_ok = identifiable and health_check(profile)
+        print(f"health: {'OK' if health_ok else 'not OK or unavailable'}")
+        _print_status_pid(state)
+        return
+
     identity_check = {
         "CODE": code_identity_checker or is_code_process,
         "GENERAL": general_identity_checker or is_general_process,
@@ -1438,14 +1498,14 @@ _TRUSTED_SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/usr/lib64/")
 _GGUF_MAX_KV = 4096
 _GGUF_MAX_SKIP_BYTES = 1024 * 1024
 _GGUF_SCALAR_SIZES = {
-    0: 1,   # UINT8
-    1: 1,   # INT8
-    2: 2,   # UINT16
-    3: 2,   # INT16
-    4: 4,   # UINT32
-    5: 4,   # INT32
-    6: 4,   # FLOAT32
-    7: 1,   # BOOL
+    0: 1,  # UINT8
+    1: 1,  # INT8
+    2: 2,  # UINT16
+    3: 2,  # INT16
+    4: 4,  # UINT32
+    5: 4,  # INT32
+    6: 4,  # FLOAT32
+    7: 1,  # BOOL
     10: 8,  # UINT64
     11: 8,  # INT64
     12: 8,  # FLOAT64
@@ -1550,9 +1610,7 @@ def verify_model_inventory(profile: Qwen36Profile) -> None:
     """Verify single-file or complete split-shard GGUF inventory before startup."""
 
     _, first_tensors, first_kv = _read_gguf_split_metadata(profile.model)
-    has_split = any(
-        key in first_kv for key in ("split.count", "split.no", "split.tensors.count")
-    )
+    has_split = any(key in first_kv for key in ("split.count", "split.no", "split.tensors.count"))
     if not has_split:
         if len(profile.shards) > 1 or (
             len(profile.shards) == 1 and profile.shards[0].artifact_path != profile.model
@@ -1642,11 +1700,7 @@ def verify_model_inventory(profile: Qwen36Profile) -> None:
 def _controlled_runtime_env() -> dict[str, str]:
     """Return a clean subprocess environment free of loader and backend overrides."""
 
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("LD_", "GGML_"))
-    }
+    return {key: value for key, value in os.environ.items() if not key.startswith(("LD_", "GGML_"))}
 
 
 def _controlled_runtime_dir(profile: Qwen36Profile) -> Path:
@@ -1678,9 +1732,7 @@ def _verify_runtime_libraries(profile: Qwen36Profile, controlled_env: dict[str, 
                 f"{profile.identity} runtime refused: cannot read binary: {error}"
             ) from error
         if digest != profile.runtime_sha256:
-            raise LauncherError(
-                f"{profile.identity} runtime refused: executable SHA-256 mismatch"
-            )
+            raise LauncherError(f"{profile.identity} runtime refused: executable SHA-256 mismatch")
 
     if not profile.runtime_libraries:
         return
@@ -2150,7 +2202,9 @@ def _qwen36_profile_from_manifest(
             or layers["client_effective_ctx"] != 131072
             or max_output_tokens != 8192
         ):
-            raise ValueError("candidate context budget does not match qualified 131072/8192 contract")
+            raise ValueError(
+                "candidate context budget does not match qualified 131072/8192 contract"
+            )
         if (
             endpoint["host"] != "127.0.0.1"
             or endpoint["path"] != "/v1"
