@@ -1817,7 +1817,12 @@ def test_qwen4_runtime_dependency_integrity_and_controlled_env(
             soname_path.symlink_to(target)
         libs.append(launcher.RuntimeLibrary(lib.soname, target, sha256(content).hexdigest()))
         ld_lines.append(f"\t{lib.soname} => {soname_path} (0x00007f00)")
-    ld_lines.append("\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f00)")
+    sys_lib_dir = tmp_path / "sys_lib"
+    sys_lib_dir.mkdir()
+    sys_libc = sys_lib_dir / "libc.so.6"
+    sys_libc.write_bytes(b"libc")
+    monkeypatch.setattr(launcher, "_TRUSTED_SYSTEM_LIB_PREFIXES", (f"{sys_lib_dir.resolve()}/",))
+    ld_lines.append(f"\tlibc.so.6 => {sys_libc} (0x00007f00)")
     ld_output = "\n".join(ld_lines)
 
     prof = replace(base, runtime=rt, runtime_sha256=rt_hash, runtime_libraries=tuple(libs))
