@@ -14,7 +14,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 export const EXPECTED_API_VERSION = 1;
 const RETIRED_QWEN3_CODER_ID =
   "/models/gguf/qwen3-coder-30b-a3b/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf";
-const QWEN4_PROMPT = "/home/grzanka/Benchmarks/qwen4-mtp/GOD-MODE-04-PRODUCTION/FINAL-SYSTEM-PROMPT.md";
+// Qualified prompt artifact; tests may point this at a byte-identical fixture.
+// The SHA-256 pin below still gates whichever file is read.
+const QWEN4_PROMPT = process.env.NEURALENGINE_QWEN4_SYSTEM_PROMPT
+  ?? "/home/grzanka/Benchmarks/qwen4-mtp/GOD-MODE-04-PRODUCTION/FINAL-SYSTEM-PROMPT.md";
 const QWEN4_PROMPT_SHA256 = "f4f8d0ee7bbc0a0d495f27c7b81c9e42ccd0fbee46df393c474416bc20044478";
 const QWEN4_REQUEST_TIMEOUT_MS = 1_800_000;
 const QWEN4_MONITOR_INTERVAL_MS = 10_000;

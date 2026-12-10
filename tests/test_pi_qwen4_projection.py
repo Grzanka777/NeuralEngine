@@ -10,6 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSION = ROOT / "integrations/pi/extensions/local-model-projection.ts"
+PROMPT_FIXTURE = ROOT / "tests/fixtures/qwen4/FINAL-SYSTEM-PROMPT.md"
 
 
 def run_node(
@@ -21,6 +22,7 @@ def run_node(
         env={
             **os.environ,
             "NEURALENGINE_MANIFEST": str(manifest_path or ROOT / "llm-manifest.json"),
+            "NEURALENGINE_QWEN4_SYSTEM_PROMPT": str(PROMPT_FIXTURE),
             "NEURALENGINE_QWEN4_EVIDENCE_DIR": str(evidence_dir),
         },
         capture_output=True,
@@ -121,7 +123,7 @@ def test_qwen4_native_transport_context_tools_evidence_and_lifecycle(
       "profile=qwen4-primary | reasoning=low/512(default),medium/2048,high/4096,xhigh/8192 |"));
 
     const prompt = readFileSync(
-      "/home/grzanka/Benchmarks/qwen4-mtp/GOD-MODE-04-PRODUCTION/FINAL-SYSTEM-PROMPT.md", "utf8"
+      {json.dumps(str(PROMPT_FIXTURE))}, "utf8"
     );
     const built = buildQwen4Payload({{
       model: source.model_id,
@@ -485,14 +487,21 @@ def test_invalid_local_manifest_disables_only_local_provider(
     assert result.returncode == 0, f"Node harness failed:\n{result.stdout}\n{result.stderr}"
 
 
-@pytest.mark.parametrize("working_dir", [Path.home(), Path("/tmp")])
+@pytest.mark.parametrize("working_dir_kind", ["home", "outside"])
 def test_global_extension_resolves_manifest_outside_working_directory(
     tmp_path: Path,
-    working_dir: Path,
+    working_dir_kind: str,
 ) -> None:
+    home = tmp_path / "home"
+    canonical = home / "Work" / "NeuralEngine"
+    canonical.mkdir(parents=True)
+    shutil.copy2(ROOT / "llm-manifest.json", canonical / "llm-manifest.json")
     extension = tmp_path / "global-extension" / "local-model-projection.ts"
     extension.parent.mkdir()
     shutil.copy2(EXTENSION, extension)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    working_dir = home if working_dir_kind == "home" else outside
     script = f"""
     import assert from "node:assert/strict";
     import {{ registerLocalModelProjection }} from {json.dumps(extension.as_uri())};
@@ -511,6 +520,8 @@ def test_global_extension_resolves_manifest_outside_working_directory(
     """
     env = os.environ.copy()
     env.pop("NEURALENGINE_MANIFEST", None)
+    env["HOME"] = str(home)
+    env["NEURALENGINE_QWEN4_SYSTEM_PROMPT"] = str(PROMPT_FIXTURE)
     result = subprocess.run(
         ["node", "--input-type=module", "--experimental-strip-types", "-e", script],
         cwd=working_dir,

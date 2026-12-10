@@ -1505,6 +1505,7 @@ def test_qwen_missing_gguf_fails_closed(tmp_path: Path, monkeypatch: pytest.Monk
     from dataclasses import replace
 
     profile = replace(launcher.qwen36_profile(), model=tmp_path / "missing.gguf")
+    monkeypatch.setattr(launcher, "_qwen4_policy_transition", lambda: None)
     monkeypatch.setattr(launcher, "_qwen4_require_nohang", lambda: None)
     monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: None)
     with pytest.raises(launcher.LauncherError, match="regular non-symlink file"):
@@ -2924,7 +2925,7 @@ def test_qwen4_cold_start_uses_exact_runtime_and_duplicate_borrows(
 
     profile = launcher.qwen36_profile("qwen4-gold-lean")
     config = (
-        Path("/home/grzanka/Benchmarks/qwen4-mtp/QWEN4-GOLD-LEAN-COMPLETION/FINAL-CONFIG.sh")
+        (Path(__file__).parent / "fixtures" / "qwen4" / "FINAL-CONFIG.sh")
         .read_text()
         .splitlines()[1]
         .removeprefix("exec ")
@@ -2945,6 +2946,7 @@ def test_qwen4_cold_start_uses_exact_runtime_and_duplicate_borrows(
     monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: {})
     monkeypatch.setattr(launcher, "verify_model_inventory", lambda _: None)
     monkeypatch.setattr(launcher, "verify_qwen36_runtime", lambda _: None)
+    monkeypatch.setattr(launcher, "_controlled_runtime_dir", lambda _profile: tmp_path)
     monkeypatch.setattr(launcher, "_qwen36_state", lambda _: state)
     monkeypatch.setattr(launcher, "process_start_ticks", lambda pid: 654 if pid == 321 else None)
     monkeypatch.setattr(launcher, "is_qwen36_process", lambda pid, _: pid == 321)
