@@ -6,10 +6,10 @@ description: Switch among NeuralEngine's GENERAL, CODE, and GPT-OSS local models
 # Local model lifecycle
 
 Use `scripts/pi-local general -- PI_ARGS...` for GENERAL, REVIEWER and SEEK.
-The launcher selects the manifest-backed Qwen3.6 Q6_K endpoint and acquires
-process ownership through the existing launcher. SEEK remains read-only.
-The legacy GENERAL switch route refuses. Check the exact deployment with
-`scripts/llm project-profile current-qwen36`.
+The manifest selects Qwen4 35B A3B UD-Q4_K_XL. Its Pi projection starts the
+`qwen4-primary` profile through `scripts/llm` and tracks STARTED or BORROWED
+ownership. SEEK remains read-only. Check the deployment with
+`scripts/llm project-profile qwen4-primary`.
 
 Use CODE (Nemotron Q5) for bounded coding work and GPT-OSS only for an
 explicit PATCH request. Those paths retain their existing role runner and

@@ -57,6 +57,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      - name: Install fish and jq for q4 control tests
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fish jq
+          fish --version
+          jq --version
+
       - name: Ruff format check
         run: uv run ruff format --check .
 

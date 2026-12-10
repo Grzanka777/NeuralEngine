@@ -19,7 +19,7 @@ COMMANDS = (
     "ship",
 )
 
-GENERAL_MODEL = "Qwen3.6"
+GENERAL_MODEL = "Qwen4"
 CODE_MODEL = "Nemotron Q5"
 PATCH_MODEL = "GPT-OSS"
 ROLE_SKILL = PI_ROOT / "skills/neuralengine-roles/SKILL.md"
@@ -46,15 +46,14 @@ def _role_line(text: str, role: str) -> str:
     return next(line for line in text.splitlines() if line.strip().startswith(f"| {role} "))
 
 
-def test_pi_project_settings_select_local_general_and_existing_adapters() -> None:
+def test_pi_project_settings_default_to_flash_and_keep_existing_adapters() -> None:
     settings = _settings()
 
     assert "enabledModels" not in settings
     manifest = json.loads((REPOSITORY_ROOT / "llm-manifest.json").read_bytes())
     pi = manifest["clients"]["pi"]
-    profile = manifest["runtime_profiles"][pi["role_profiles"]["GENERAL"]]
-    assert settings["defaultProvider"] == pi["provider"] == "neuralengine-local"
-    assert settings["defaultModel"] == manifest["models"][profile["model_ref"]]["model_id"]
+    assert settings["defaultProvider"] == pi["cloud_default_provider"] == "deepseek"
+    assert settings["defaultModel"] == pi["cloud_default_model"] == "deepseek-flash"
     assert settings["extensions"] == ["extensions/neuralengine-guard.ts"]
     assert settings["skills"] == [
         "skills/neuralengine-development",
@@ -85,7 +84,7 @@ def test_pi_project_has_no_automatic_cloud_fallback() -> None:
     settings = _settings()
     assert settings["defaultProvider"] not in FORBIDDEN_PROVIDERS
     append_system = (PI_ROOT / "APPEND_SYSTEM.md").read_text(encoding="utf-8")
-    assert "Cloud escalation is explicit" in append_system
+    assert "Fresh sessions default to DeepSeek FLASH" in append_system
     assert "no automatic cloud fallback" in append_system
 
 

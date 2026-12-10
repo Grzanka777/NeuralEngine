@@ -671,7 +671,12 @@ def test_native_qwen_projection_admits_memory_and_settles(
     assert result.returncode == 0, result.stderr
     payload = json.loads(case.request_payload())
     assert payload["url"] == QWEN_URL + "/chat/completions"
-    assert payload["request"]["model"] == DESTINATIONS["qwen"]["model"]
+    expected_model = (
+        "qwen4"
+        if QWEN_RUNTIME["runtime"].get("engine") == "gufo"
+        else MANIFEST["models"][QWEN_RUNTIME["model_ref"]]["artifact_path"]
+    )
+    assert payload["request"]["model"] == expected_model
     assert "MANIFEST-PROJECTION-CANARY" in case.request_payload()
     receipt, session, confirmation = _result(case)
     assert receipt["status"] == "NO_VERIFIER"
@@ -681,7 +686,7 @@ def test_native_qwen_projection_admits_memory_and_settles(
     assert receipt["context_supplied"] is True
     assert case.cli("apply", session, "--confirm-authority", confirmation).returncode == 1
     calls = (case.workspace / "lifecycle.log").read_text().splitlines()
-    expected = ["switch-json", "verify-json"]
+    expected = ["switch-json", "verify-json", "verify-json"]
     if ownership == "STARTED":
         expected.append("stop-owned-json")
     assert calls == expected

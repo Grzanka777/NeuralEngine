@@ -9,9 +9,28 @@ Socket.prototype.connect = function () {
 let requestedTool = false;
 const fetchMock = async (input, options) => {
   const url = typeof input === "string" ? input : input.url ?? String(input);
-  const body = options?.body;
-  if (!url.endsWith("/chat/completions") || typeof body !== "string") {
+  const body = options?.body ?? (input instanceof Request ? await input.clone().text() : undefined);
+  if (typeof body !== "string") {
     throw new Error("Unexpected test transport request");
+  }
+  if (url.endsWith("/v1/chat/completions/input_tokens")) {
+    return new Response(JSON.stringify({ input_tokens: 1 }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  if (url.endsWith("/apply-template")) {
+    const request = JSON.parse(body);
+    return new Response(JSON.stringify({ prompt: JSON.stringify(request.messages) }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  if (url.endsWith("/tokenize")) {
+    return new Response(JSON.stringify({ tokens: [1] }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  if (!url.endsWith("/chat/completions")) {
+    throw new Error(`Unexpected test transport route: ${url}`);
   }
   if (process.env.MEMORY_TEST_REQUIRE_NO_REDIRECT && options?.redirect !== "error") {
     throw new Error("Projected Qwen request must deny redirects");

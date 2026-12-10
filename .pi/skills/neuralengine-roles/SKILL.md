@@ -13,7 +13,7 @@ commands, controls, workflow states, or authorization.
 
 | Role | Pi provider | Model | Position |
 | --- | --- | --- | --- |
-| GENERAL | `neuralengine-local` | Qwen3.6 Q6_K | Default local reasoning |
+| GENERAL | `neuralengine-local` | Qwen4 35B A3B UD-Q4_K_XL | Default local reasoning |
 | CODE | `neural-code` | Nemotron Q5 | Bounded implementation |
 | PATCH | `local-gptoss` | GPT-OSS | Explicit bounded patch specialist |
 | VISION | none | UNFILLED | Fail closed |

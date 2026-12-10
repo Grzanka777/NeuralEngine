@@ -117,6 +117,43 @@
         "path": "/v1"
       },
       "runtime": {
+        "engine": "gufo",
+        "image": "ghcr.io/gufo-org/toolboxes/gufo-runtime:0.40.0",
+        "image_digest": "sha256:5879bce86eafb25d8fcd2e60098461487b44084f5d31fd932ebf772038e7afec",
+        "container_name": "neuralengine-qwen4-gufo",
+        "drafter": {
+          "path": "/models/gguf/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf",
+          "sha256": "b35fce58d49dcfea1d8eb4907b2a7791d4fed3de5f309113b95b81613ca590dc"
+        },
+        "source_evidence": "tests/fixtures/qwen4/engine-02b-argv.json",
+        "backend": "Vulkan",
+        "device": "Vulkan0",
+        "version": "0.40.0",
+        "build_number": 0,
+        "commit": "37f2000",
+        "device_name": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)"
+      },
+      "context_layers": {
+        "model_max_ctx": {
+          "model_ref": "qwen4-ud-q4-k-xl"
+        },
+        "runtime_ctx": 131072,
+        "slot_ctx": 131072,
+        "client_effective_ctx": 131072
+      },
+      "max_output_tokens": 16384,
+      "selection_status": "ACTIVE_QWEN4"
+    },
+    "qwen4-gold-lean": {
+      "legacy_cli_alias": "qwen4-gold-lean",
+      "legacy_identity": "QWEN4GOLD",
+      "model_ref": "qwen4-ud-q4-k-xl",
+      "endpoint": {
+        "host": "127.0.0.1",
+        "port": 18086,
+        "path": "/v1"
+      },
+      "runtime": {
         "binary": "/home/grzanka/build/llama-b12981/build/bin/llama-server",
         "sha256": "bccb7175eccefff81e7672d8e558333533630bfb9d6961f742d478ff9800b16c",
         "source_provenance": "/home/grzanka/build/llama-b12981/llama.cpp-b12981",
@@ -170,10 +207,14 @@
         "client_effective_ctx": 131072
       },
       "max_output_tokens": 8192,
-      "selection_status": "ACTIVE_QWEN4",
+      "selection_status": "OPTIONAL_MANUAL_GOLD_LEAN",
       "arguments": [
         "-m",
         "{model_path}",
+        "--host",
+        "{host}",
+        "--port",
+        "{port}",
         "-dev",
         "{device}",
         "-ngl",
@@ -181,9 +222,9 @@
         "-c",
         "{runtime_ctx}",
         "-b",
-        "1024",
+        "2048",
         "-ub",
-        "512",
+        "1024",
         "-fa",
         "on",
         "--jinja",
@@ -195,10 +236,20 @@
         "draft-mtp",
         "--spec-draft-n-max",
         "2",
-        "--host",
-        "{host}",
-        "--port",
-        "{port}"
+        "-lm",
+        "mmap",
+        "-lzm",
+        "on",
+        "--cache-ram",
+        "0",
+        "--ctx-checkpoints",
+        "0",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-lv",
+        "4"
       ]
     }
   },
@@ -234,7 +285,7 @@
       "cloud_default_provider": "deepseek",
       "cloud_default_model": "deepseek-flash",
       "cloud_provider_catalog": "Pi built-in providers",
-      "local_lifecycle": false,
+      "local_lifecycle": true,
       "projection_source": "llm-manifest.json"
     }
   }

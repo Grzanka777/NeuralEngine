@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import struct
 import subprocess
@@ -275,7 +276,7 @@ def _local_port(address: str) -> int | None:
         return None
     try:
         return int(port)
-    except ValueError:
+    except ValueError, TypeError:
         return None
 
 
@@ -1999,6 +2000,377 @@ def _signal_verified_process(
 
 
 ROOT = Path(__file__).resolve().parent.parent
+QWEN4_POLICY_TRANSITION = Path(
+    "/home/grzanka/Benchmarks/qwen4-mtp/QWEN4-RESTORE-01/POLICY-TRANSITION.json"
+)
+QWEN4_POLICY_STOP = Path("/home/grzanka/Benchmarks/qwen4-mtp/QWEN4-READY-TO-USE/state/STOP.json")
+QWEN4_GPU_TEMP_LIMIT_MC = 80_000
+QWEN4_MEM_AVAILABLE_MIN_PERCENT = 20
+QWEN4_CONFLICT_PORTS = (*CONFLICT_PORTS, 18434)
+QWEN4_GUFO_IMAGE_DIGEST = "sha256:5879bce86eafb25d8fcd2e60098461487b44084f5d31fd932ebf772038e7afec"
+QWEN4_GUFO_DRAFTER_SHA256 = "b35fce58d49dcfea1d8eb4907b2a7791d4fed3de5f309113b95b81613ca590dc"
+QWEN4_GUFO_IMAGE = "ghcr.io/gufo-org/toolboxes/gufo-runtime:0.40.0"
+QWEN4_GUFO_CONTAINER_NAME = "neuralengine-qwen4-gufo"
+QWEN4_GUFO_EXECUTABLE = "/bin/gufo"
+QWEN4_GUFO_VERSION = "0.40.0"
+QWEN4_GUFO_COMMIT = "37f2000"
+QWEN4_GUFO_DRAFTER = Path("/models/gguf/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf")
+QWEN4_GUFO_QUALIFIED_ARGV = tuple(
+    shlex.split(
+        """podman run --rm --pull=never --network=host --name engine02b-gufo-owned
+        --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups --device /dev/kfd
+        --device /dev/dri --ulimit memlock=-1
+        -v /models/gguf/qwen4-35b-a3b/UD-Q4_K_XL:/model:ro
+        -v /models/gguf/qwen4-35b-a3b/MTP:/mtp:ro
+        ghcr.io/gufo-org/toolboxes/gufo-runtime:0.40.0 gufo serve --host 127.0.0.1
+        --port 18086 --sessions 1 llm
+        --model /model/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+        --served-model-name qwen4 --context 131072 --speculative mtp
+        --mtp-model /mtp/mtp-Qwen4-35B-A3B-Q5_K.gguf --temperature 0 --seed 1234
+        --reasoning-budget 512 --cache-ram-bytes off --stall-timeout-ms 120000
+        --request-timeout-ms 1800000 --log-progress"""
+    )
+)
+
+# Deployment server-default reasoning budget (TASK-010). The frozen qualified
+# argv above stays byte-identical ENGINE-02B evidence; _gufo_command
+# substitutes this single value at launch. Explicit per-request budgets
+# (Pi profiles) always override this default.
+QWEN4_GUFO_REASONING_BUDGET = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class GufoRuntime:
+    image: str
+    image_digest: str
+    container_name: str
+    drafter: Path
+    drafter_sha256: str
+
+
+def _verified_gufo_image_id(runtime: GufoRuntime) -> str:
+    """Resolve the local qualified image without pulling and bind launches to its ID."""
+    try:
+        result = subprocess.run(
+            ["podman", "image", "inspect", "--format", "{{.Id}} {{.Digest}}", runtime.image],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LauncherError(f"Gufo local image inspection failed: {error}") from error
+    parts = result.stdout.split()
+    if (
+        result.returncode != 0
+        or len(parts) != 2
+        or not re.fullmatch(r"[a-f0-9]{64}", parts[0])
+        or parts[1] != runtime.image_digest
+    ):
+        raise LauncherError("Gufo local image is missing or does not match the qualified digest")
+    return parts[0]
+
+
+def _verify_gufo_drafter(runtime: GufoRuntime) -> None:
+    path = runtime.drafter
+    if path.is_symlink() or not path.is_file():
+        raise LauncherError("Gufo drafter refused: expected a regular non-symlink file")
+    try:
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as error:
+        raise LauncherError(f"Gufo drafter refused: {error}") from error
+    if digest != runtime.drafter_sha256:
+        raise LauncherError("Gufo drafter refused: SHA-256 mismatch")
+
+
+def _require_rootless_podman() -> None:
+    try:
+        result = subprocess.run(
+            ["podman", "info", "--format", "{{.Host.Security.Rootless}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LauncherError(f"Gufo Podman rootless verification failed: {error}") from error
+    if result.returncode != 0 or result.stdout.strip() != "true":
+        raise LauncherError("Gufo requires rootless Podman")
+
+
+def _gufo_command(runtime: GufoRuntime, image_id: str, cidfile: Path) -> tuple[str, ...]:
+    if not re.fullmatch(r"[a-f0-9]{64}", image_id):
+        raise LauncherError("Gufo launch refused: invalid immutable image ID")
+    args = list(QWEN4_GUFO_QUALIFIED_ARGV)
+    args[args.index("engine02b-gufo-owned")] = runtime.container_name
+    args[args.index(QWEN4_GUFO_IMAGE)] = image_id
+    args[args.index("--reasoning-budget") + 1] = str(QWEN4_GUFO_REASONING_BUDGET)
+    image_index = args.index(image_id)
+    args[image_index:image_index] = ["--cidfile", str(cidfile)]
+    return tuple(args)
+
+
+def _gufo_container(profile: Qwen36Profile) -> dict[str, Any] | None:
+    """Inspect this profile's container by exact name; None means it is absent."""
+    assert profile.gufo is not None
+    try:
+        result = subprocess.run(
+            ["podman", "container", "inspect", profile.gufo.container_name],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LauncherError(f"Gufo container inspection failed: {error}") from error
+    if result.returncode != 0:
+        if "no such" in (result.stdout + result.stderr).lower():
+            return None
+        raise LauncherError(
+            f"Gufo container inspection failed: {result.stderr.strip() or result.returncode}"
+        )
+    try:
+        value = json.loads(result.stdout)
+    except ValueError as error:
+        raise LauncherError(f"Gufo container inspection returned invalid JSON: {error}") from error
+    if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
+        raise LauncherError("Gufo container inspection is ambiguous")
+    return value[0]
+
+
+def _gufo_container_id(container: dict[str, Any]) -> str:
+    container_id = container.get("Id")
+    if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise LauncherError("Gufo container identity is unavailable or malformed")
+    return container_id
+
+
+def _gufo_container_state(profile: Qwen36Profile) -> tuple[int, int, str] | None:
+    """Return running container PID, start ticks and immutable Id, or None when absent."""
+    container = _gufo_container(profile)
+    if container is None:
+        return None
+    state = container.get("State")
+    if not isinstance(state, dict) or state.get("Running") is not True:
+        return None
+    container_id = _gufo_container_id(container)
+    pid = state.get("Pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise LauncherError("Gufo container reports no valid process")
+    ticks = process_start_ticks(pid)
+    if ticks is None:
+        raise LauncherError("Gufo container process start identity is unavailable")
+    return pid, ticks, container_id
+
+
+def _argv_has_pair(command: Sequence[str], flag: str, value: str) -> bool:
+    return any(
+        command[index] == flag and command[index + 1] == value for index in range(len(command) - 1)
+    )
+
+
+def _gufo_process_ok(pid: int, profile: Qwen36Profile) -> bool:
+    """Verify the container process runs the qualified Gufo serve command.
+
+    The image entrypoint is `/bin/gufo` (pinned by digest), so argv[0] is either that
+    absolute path or the bare name when the image is invoked through PATH lookup.
+    """
+    command = _process_command_line(pid)
+    if not command or command[0] not in {QWEN4_GUFO_EXECUTABLE, "gufo"}:
+        return False
+    if len(command) < 2 or command[1] != "serve":
+        return False
+    return (
+        _argv_has_pair(command, "--host", profile.host)
+        and _argv_has_pair(command, "--port", str(profile.port))
+        and _argv_has_pair(command, "--served-model-name", profile.served_identity())
+        and _argv_has_pair(command, "--context", str(profile.runtime_ctx))
+        and _argv_has_pair(command, "--speculative", "mtp")
+    )
+
+
+def _gufo_owner(profile: Qwen36Profile, state: PortState) -> tuple[int, int]:
+    """Verify container image, process identity, loopback binding and readiness."""
+    assert profile.gufo is not None
+    if (
+        not state.listening
+        or len(state.pids) != 1
+        or state.addresses != (f"{profile.host}:{profile.port}",)
+    ):
+        raise LauncherError(
+            "Gufo runtime refused: listener ownership or loopback binding is ambiguous"
+        )
+    container = _gufo_container(profile)
+    if container is None:
+        raise LauncherError("Gufo runtime refused: no running container owns the listener")
+    container_id = _gufo_container_id(container)
+    image_id = _verified_gufo_image_id(profile.gufo)
+    if container.get("Image") != image_id:
+        raise LauncherError("Gufo runtime refused: container image is not the qualified artifact")
+    owner = _gufo_container_state(profile)
+    if owner is None or owner[0] != state.pids[0] or owner[2] != container_id:
+        raise LauncherError("Gufo runtime refused: container process does not own the listener")
+    pid, ticks, _verified_container_id = owner
+    if not _gufo_process_ok(pid, profile) or not _qwen36_health_ok(profile):
+        raise LauncherError("Gufo runtime refused: listener identity is stale or unready")
+    return pid, ticks
+
+
+def _created_gufo_container_id(cidfile: Path, process: subprocess.Popen[bytes]) -> str | None:
+    """Read the immutable ID Podman recorded for this exact start attempt.
+
+    `podman run --cidfile` writes the created container's ID when the
+    container is created; anything missing or malformed yields None so
+    rollback never falls back to the mutable container name.
+    """
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            value = cidfile.read_text(encoding="utf-8").strip()
+        except OSError:
+            value = ""
+        if re.fullmatch(r"[0-9a-f]{64}", value):
+            return value
+        if value or process.poll() is not None or time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def _remove_gufo_container(profile: Qwen36Profile, container_id: str | None) -> None:
+    """Remove only the container created by this start attempt, by immutable ID.
+
+    Without a validated creation identity there is no safe rollback target:
+    the mutable container name is never used destructively.
+    """
+    assert profile.gufo is not None
+    if container_id is None or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        print(
+            "Gufo rollback refused: created container identity is unavailable; "
+            f"not removing by name (possible leftover: {profile.gufo.container_name})",
+            file=sys.stderr,
+        )
+        return
+    try:
+        result = subprocess.run(
+            ["podman", "rm", "--force", container_id],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(
+            f"Gufo rollback cleanup failed for container {container_id}: {error}",
+            file=sys.stderr,
+        )
+        return
+    if result.returncode != 0:
+        detail = result.stderr.strip() or str(result.returncode)
+        print(
+            f"Gufo rollback cleanup failed for container {container_id}: {detail}",
+            file=sys.stderr,
+        )
+
+
+def _wait_gufo_container_gone(profile: Qwen36Profile, timeout_seconds: float = 60.0) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if _gufo_container(profile) is None:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1.0)
+
+
+def _start_gufo(profile: Qwen36Profile) -> tuple[int, int, str]:
+    """Start or borrow the qualified Gufo container, preserving ownership semantics."""
+    assert profile.gufo is not None
+    _qwen4_policy_transition()
+    _qwen4_require_nohang()
+    _qwen4_safety_check()
+    verify_model_inventory(profile)
+    _require_rootless_podman()
+    image_id = _verified_gufo_image_id(profile.gufo)
+    _verify_gufo_drafter(profile.gufo)
+    state = _qwen36_state(profile)
+    if state.listening:
+        return (*_gufo_owner(profile, state), "BORROWED")
+    if _gufo_container(profile) is not None:
+        raise LauncherError("Gufo runtime refused: a non-running container already uses its name")
+    log = _state_log_path().with_name("qwen4-gufo.log")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    cidfile = log.with_name("qwen4-gufo.cid")
+    cidfile_cleared = True
+    try:
+        cidfile.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        cidfile_cleared = False
+    with log.open("ab") as handle:
+        process = subprocess.Popen(
+            _gufo_command(profile.gufo, image_id, cidfile),
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    created_container_id: str | None = None
+    try:
+        if cidfile_cleared:
+            created_container_id = _created_gufo_container_id(cidfile, process)
+
+        def healthy() -> bool:
+            _qwen4_safety_check()
+            return _qwen36_health_ok(profile)
+
+        if not wait_for_health(health_check=healthy):
+            raise LauncherError("Gufo runtime start failed: container did not become ready")
+        _qwen4_safety_check()
+        pid, ticks = _gufo_owner(profile, _qwen36_state(profile))
+        if process.poll() is not None:
+            raise LauncherError("Gufo runtime start failed: launcher exited before readiness")
+    except BaseException:
+        _remove_gufo_container(profile, created_container_id)
+        _terminate_started_process(process)
+        with suppress(OSError):
+            cidfile.unlink(missing_ok=True)
+        raise
+    return pid, ticks, "STARTED"
+
+
+def _gufo_stop_owned(profile: Qwen36Profile, pid: int, ticks: int) -> str:
+    """Stop only the verified container whose PID/start identity matches the receipt."""
+    assert profile.gufo is not None
+    current = _gufo_container_state(profile)
+    if current is None:
+        if _gufo_container(profile) is not None:
+            return "NOT_OWNED_OR_REPLACED"
+        if port_state(profile.port).listening:
+            raise LauncherError(
+                "Gufo cleanup refused: port is listening without the owned container"
+            )
+        return "STOPPED"
+    current_pid, current_ticks, container_id = current
+    if (current_pid, current_ticks) != (pid, ticks):
+        return "NOT_OWNED_OR_REPLACED"
+    try:
+        result = subprocess.run(
+            ["podman", "stop", "--time", "30", container_id],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LauncherError(f"Gufo cleanup failed: {error}") from error
+    if result.returncode != 0:
+        raise LauncherError(f"Gufo cleanup failed: {result.stderr.strip() or result.returncode}")
+    if not _wait_gufo_container_gone(profile) or not wait_for_port_closed(profile.port):
+        raise LauncherError("Gufo cleanup failed: container or port is still present")
+    return "STOPPED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2044,9 +2416,18 @@ class Qwen36Profile:
     runtime_sha256: str | None = None
     runtime_libraries: tuple[RuntimeLibrary, ...] = ()
     max_output_tokens: int | None = None
+    engine: str = "llama-server"
+    gufo: GufoRuntime | None = None
+    served_model_name: str | None = None
 
     def endpoint(self) -> str:
         return f"http://{self.host}:{self.port}{self.api_path}"
+
+    def served_identity(self) -> str:
+        return self.served_model_name or str(self.model)
+
+    def requires_qwen4_safety(self) -> bool:
+        return self.engine == "gufo" or self.identity != "QWEN36"
 
     def command(self) -> tuple[str, ...]:
         return (str(self.runtime), *self.arguments)
@@ -2176,15 +2557,54 @@ def _qwen36_profile_from_manifest(
             profile["endpoint"],
             profile["context_layers"],
         )
-        artifact, binary = Path(model["artifact_path"]), Path(runtime["binary"])
+        artifact = Path(model["artifact_path"])
         is_candidate = profile["legacy_identity"] != "QWEN36"
-        runtime_sha256 = runtime.get("sha256")
-        if runtime_sha256 is not None and not re.fullmatch(r"[a-f0-9]{64}", str(runtime_sha256)):
-            raise ValueError("invalid runtime sha256")
-        if is_candidate and runtime_sha256 is None:
-            raise ValueError("candidate runtime requires pinned sha256")
-        runtime_libraries = _parse_runtime_libraries(runtime, binary, required=is_candidate)
+        engine = runtime.get("engine", "llama-server")
+        if engine not in {"llama-server", "gufo"}:
+            raise ValueError("unsupported runtime engine")
+        is_gufo = engine == "gufo"
+        candidate_llama = is_candidate and not is_gufo
         shards = _parse_shards(model, artifact)
+        gufo: GufoRuntime | None = None
+        served_model_name: str | None = None
+        binary = Path(runtime["binary"]) if not is_gufo else Path("/usr/bin/podman")
+        if is_gufo:
+            drafter = runtime["drafter"]
+            gufo = GufoRuntime(
+                image=runtime["image"],
+                image_digest=runtime["image_digest"],
+                container_name=runtime["container_name"],
+                drafter=Path(drafter["path"]),
+                drafter_sha256=drafter["sha256"],
+            )
+            frozen = QWEN4_GUFO_QUALIFIED_ARGV
+            served_model_name = frozen[frozen.index("--served-model-name") + 1]
+            if (
+                not is_candidate
+                or not set(runtime).isdisjoint({"binary", "sha256", "libraries"})
+                or profile.get("arguments")
+                or gufo.image != QWEN4_GUFO_IMAGE
+                or gufo.image_digest != QWEN4_GUFO_IMAGE_DIGEST
+                or gufo.container_name != QWEN4_GUFO_CONTAINER_NAME
+                or gufo.drafter != QWEN4_GUFO_DRAFTER
+                or gufo.drafter_sha256 != QWEN4_GUFO_DRAFTER_SHA256
+                or runtime["version"] != QWEN4_GUFO_VERSION
+                or runtime["commit"] != QWEN4_GUFO_COMMIT
+                or len(shards) < 2
+                or shards[0].artifact_path != artifact
+            ):
+                raise ValueError("Gufo profile does not match the frozen qualified runtime")
+            runtime_sha256 = None
+            runtime_libraries: tuple[RuntimeLibrary, ...] = ()
+        else:
+            runtime_sha256 = runtime.get("sha256")
+            if runtime_sha256 is not None and not re.fullmatch(
+                r"[a-f0-9]{64}", str(runtime_sha256)
+            ):
+                raise ValueError("invalid runtime sha256")
+            if is_candidate and runtime_sha256 is None:
+                raise ValueError("candidate runtime requires pinned sha256")
+            runtime_libraries = _parse_runtime_libraries(runtime, binary, required=is_candidate)
         max_output_tokens = profile.get("max_output_tokens")
         if max_output_tokens is not None:
             if (
@@ -2196,14 +2616,18 @@ def _qwen36_profile_from_manifest(
                 raise ValueError("invalid max_output_tokens budget")
         elif is_candidate:
             raise ValueError("candidate profile requires explicit max_output_tokens")
+        expected_max_output = {
+            "qwen4-primary": 16384,
+            "qwen4-gold-lean": 8192,
+        }.get(name)
         if is_candidate and (
             layers["runtime_ctx"] != 131072
             or layers["slot_ctx"] != 131072
             or layers["client_effective_ctx"] != 131072
-            or max_output_tokens != 8192
+            or max_output_tokens != expected_max_output
         ):
             raise ValueError(
-                "candidate context budget does not match qualified 131072/8192 contract"
+                "candidate context budget does not match qualified 131072-token contract"
             )
         if (
             endpoint["host"] != "127.0.0.1"
@@ -2221,52 +2645,125 @@ def _qwen36_profile_from_manifest(
             <= model["model_max_ctx"]["tokens"]
         ):
             raise ValueError("unsafe runtime, endpoint, inventory or context settings")
-        arguments = tuple(
-            argument.format(
-                model_path=artifact,
-                device=runtime["device"],
-                runtime_ctx=layers["runtime_ctx"],
-                host=endpoint["host"],
-                port=endpoint["port"],
-            )
-            for argument in profile["arguments"]
-        )
-        expected = {
-            "-m": str(artifact),
-            "-dev": runtime["device"],
-            "--host": endpoint["host"],
-            "--port": str(endpoint["port"]),
-            "-c": str(layers["runtime_ctx"]),
-            "--parallel": "1",
-            "--reasoning": "off",
-        }
-        flags, jinja_count = _parse_strict_argv(arguments)
-        if jinja_count != 1:
-            raise ValueError("runtime requires the deployed Jinja template mode")
-        base_keys = expected.keys() | {"-ngl", "-b", "-ub", "-fa"}
-        mtp_keys = {"--spec-type", "--spec-draft-n-max"}
-        has_any_mtp = bool(flags.keys() & mtp_keys)
-        if is_candidate:
-            require_mtp = True
-        else:
-            require_mtp = has_any_mtp
-        allowed_keys = base_keys | (mtp_keys if require_mtp else set())
-        if (
-            flags.keys() != allowed_keys
-            or any(flags.get(option) != value for option, value in expected.items())
-            or any(
-                not re.fullmatch(r"[1-9][0-9]*", flags[option]) for option in ("-ngl", "-b", "-ub")
-            )
-            or flags["-fa"] != "on"
-            or (
-                require_mtp
-                and (
-                    flags.get("--spec-type") != "draft-mtp"
-                    or flags.get("--spec-draft-n-max") != "2"
+        arguments: tuple[str, ...] = ()
+        if not is_gufo:
+            arguments = tuple(
+                argument.format(
+                    model_path=artifact,
+                    device=runtime["device"],
+                    runtime_ctx=layers["runtime_ctx"],
+                    host=endpoint["host"],
+                    port=endpoint["port"],
                 )
+                for argument in profile["arguments"]
             )
-        ):
-            raise ValueError("runtime arguments do not match the deployed profile")
+            expected = {
+                "-m": str(artifact),
+                "-dev": runtime["device"],
+                "--host": endpoint["host"],
+                "--port": str(endpoint["port"]),
+                "-c": str(layers["runtime_ctx"]),
+                "--parallel": "1",
+                "--reasoning": "off",
+            }
+            if candidate_llama:
+                expected.update(
+                    {
+                        "-ngl": "99",
+                        "-b": "2048",
+                        "-ub": "1024",
+                        "-fa": "on",
+                        "--spec-type": "draft-mtp",
+                        "--spec-draft-n-max": "2",
+                        "-lm": "mmap",
+                        "-lzm": "on",
+                        "--cache-ram": "0",
+                        "--ctx-checkpoints": "0",
+                        "-ctk": "q8_0",
+                        "-ctv": "q8_0",
+                        "-lv": "4",
+                    }
+                )
+            flags, jinja_count = _parse_strict_argv(arguments)
+            if jinja_count != 1:
+                raise ValueError("runtime requires the deployed Jinja template mode")
+            base_keys = expected.keys() | {"-ngl", "-b", "-ub", "-fa"}
+            mtp_keys = {"--spec-type", "--spec-draft-n-max"}
+            has_any_mtp = bool(flags.keys() & mtp_keys)
+            require_mtp = True if is_candidate else has_any_mtp
+            qwen4_keys = {
+                "-lm",
+                "-lzm",
+                "--cache-ram",
+                "--ctx-checkpoints",
+                "-ctk",
+                "-ctv",
+                "-lv",
+            }
+            allowed_keys = base_keys | (mtp_keys if require_mtp else set())
+            if candidate_llama:
+                allowed_keys |= qwen4_keys
+            if (
+                flags.keys() != allowed_keys
+                or any(flags.get(option) != value for option, value in expected.items())
+                or any(
+                    not re.fullmatch(r"[1-9][0-9]*", flags[option])
+                    for option in ("-ngl", "-b", "-ub")
+                )
+                or flags["-fa"] != "on"
+                or (
+                    require_mtp
+                    and (
+                        flags.get("--spec-type") != "draft-mtp"
+                        or flags.get("--spec-draft-n-max") != "2"
+                    )
+                )
+            ):
+                raise ValueError("runtime arguments do not match the deployed profile")
+            if candidate_llama and arguments != (
+                "-m",
+                str(artifact),
+                "--host",
+                endpoint["host"],
+                "--port",
+                str(endpoint["port"]),
+                "-dev",
+                runtime["device"],
+                "-ngl",
+                "99",
+                "-c",
+                str(layers["runtime_ctx"]),
+                "-b",
+                "2048",
+                "-ub",
+                "1024",
+                "-fa",
+                "on",
+                "--jinja",
+                "--parallel",
+                "1",
+                "--reasoning",
+                "off",
+                "--spec-type",
+                "draft-mtp",
+                "--spec-draft-n-max",
+                "2",
+                "-lm",
+                "mmap",
+                "-lzm",
+                "on",
+                "--cache-ram",
+                "0",
+                "--ctx-checkpoints",
+                "0",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-lv",
+                "4",
+            ):
+                raise ValueError("Qwen4 arguments do not match the qualified GOLD LEAN command")
         return Qwen36Profile(
             name,
             profile["legacy_identity"],
@@ -2293,6 +2790,9 @@ def _qwen36_profile_from_manifest(
             runtime_sha256=runtime_sha256,
             runtime_libraries=runtime_libraries,
             max_output_tokens=max_output_tokens,
+            engine=engine,
+            gufo=gufo,
+            served_model_name=served_model_name,
         )
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
         raise LauncherError(f"Qwen manifest refused: {error}") from error
@@ -2309,7 +2809,122 @@ def qwen36_profile(profile_name: str | None = None) -> Qwen36Profile:
     return _qwen36_profile_from_manifest(manifest, profile_name)
 
 
+def _qwen4_policy_transition() -> None:
+    required = {
+        "Nohang active",
+        "GPU temperature at or below 80 C",
+        "maximum one active local inference runtime",
+        "verified process identity and ownership",
+        "loopback-only API",
+        "OOM and runtime-failure handling",
+        "MemAvailable at or above 20 percent",
+        "bounded startup and request execution",
+        "safe cancellation and owned-process termination",
+        "no automatic restart after failure",
+    }
+    try:
+        transition = json.loads(QWEN4_POLICY_TRANSITION.read_bytes())
+        stop_bytes = QWEN4_POLICY_STOP.read_bytes()
+        stop = json.loads(stop_bytes)
+    except (OSError, ValueError) as error:
+        raise LauncherError(f"QWEN4 policy transition evidence is unavailable: {error}") from error
+    if not isinstance(transition, dict) or not isinstance(stop, dict):
+        raise LauncherError("QWEN4 policy transition evidence must contain JSON objects")
+    previous = transition.get("preserved_stop")
+    policy = transition.get("effective_policy")
+    if (
+        transition.get("task_id") != "QWEN4-RESTORE-01"
+        or not isinstance(transition.get("authorization"), str)
+        or not transition["authorization"].strip()
+        or not isinstance(previous, dict)
+        or previous.get("path") != str(QWEN4_POLICY_STOP)
+        or previous.get("state") != "STOP"
+        or previous.get("sha256") != hashlib.sha256(stop_bytes).hexdigest()
+        or previous.get("reason") != stop.get("reason")
+        or stop.get("state") != "STOP"
+        or not isinstance(policy, dict)
+        or policy.get("id") != "QWEN4-OPERATIONAL-01"
+        or not isinstance(policy.get("preserve"), list)
+        or not all(isinstance(item, str) for item in policy["preserve"])
+        or set(policy.get("preserve", ())) != required
+        or not isinstance(policy.get("diagnostic_only"), list)
+        or not all(isinstance(item, str) for item in policy["diagnostic_only"])
+        or set(policy.get("diagnostic_only", ()))
+        != {"PSI", "process VmSwap", "physical zram growth"}
+        or transition.get("stop_latch_modified") is not False
+        or transition.get("gold_packages_modified") is not False
+    ):
+        raise LauncherError("QWEN4 policy transition does not match the preserved STOP and policy")
+
+
+def _qwen4_require_nohang() -> None:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "nohang-desktop.service"],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LauncherError(f"QWEN4 requires active Nohang protection: {error}") from error
+    if result.returncode != 0:
+        raise LauncherError("QWEN4 requires active nohang-desktop.service")
+
+
+def _qwen4_gpu_temp_mc() -> int:
+    temperatures: list[int] = []
+    for card in Path("/sys/class/drm").glob("card[0-9]*"):
+        for sensor in (card / "device" / "hwmon").glob("hwmon*"):
+            try:
+                name = (sensor / "name").read_text().strip()
+            except OSError:
+                continue
+            if name != "amdgpu":
+                continue
+            try:
+                temperatures.append(int((sensor / "temp1_input").read_text().strip()))
+            except (OSError, ValueError) as error:
+                raise LauncherError(
+                    f"QWEN4 GPU temperature telemetry is invalid: {error}"
+                ) from error
+    if len(temperatures) != 1:
+        raise LauncherError("QWEN4 requires one readable AMD GPU temperature sensor")
+    return temperatures[0]
+
+
+def _qwen4_policy_sample(meminfo: str, gpu_temp_mc: int) -> dict[str, int]:
+    try:
+        values = {
+            key: int(value.strip().split()[0])
+            for key, _, value in (line.partition(":") for line in meminfo.splitlines())
+            if key in {"MemTotal", "MemAvailable"}
+        }
+    except (ValueError, IndexError) as error:
+        raise LauncherError(f"QWEN4 memory telemetry is invalid: {error}") from error
+    if values.keys() != {"MemTotal", "MemAvailable"} or values["MemTotal"] <= 0:
+        raise LauncherError("QWEN4 memory telemetry is invalid")
+    if values["MemAvailable"] * 100 < values["MemTotal"] * QWEN4_MEM_AVAILABLE_MIN_PERCENT:
+        raise LauncherError("QWEN4 refused: MemAvailable is below 20 percent")
+    if gpu_temp_mc <= 0 or gpu_temp_mc > QWEN4_GPU_TEMP_LIMIT_MC:
+        raise LauncherError("QWEN4 refused: GPU temperature is invalid or above 80 C")
+    return {
+        "mem_total_kib": values["MemTotal"],
+        "mem_available_kib": values["MemAvailable"],
+        "gpu_temp_mc": gpu_temp_mc,
+    }
+
+
+def _qwen4_safety_check() -> dict[str, int]:
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+    except OSError as error:
+        raise LauncherError(f"QWEN4 memory telemetry is unavailable: {error}") from error
+    return _qwen4_policy_sample(meminfo, _qwen4_gpu_temp_mc())
+
+
 def is_qwen36_process(pid: int, profile: Qwen36Profile) -> bool:
+    if profile.engine == "gufo":
+        return _gufo_process_ok(pid, profile)
     try:
         # Do not resolve away the kernel's "(deleted)" suffix on an upgraded executable.
         executable = Path(f"/proc/{pid}/exe").readlink()
@@ -2343,7 +2958,7 @@ def _qwen36_model_identity_ok(profile: Qwen36Profile) -> bool:
     data = value.get("data")
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
         return False
-    return data[0].get("id") == str(profile.model)
+    return data[0].get("id") == profile.served_identity()
 
 
 def _qwen36_health_ok(profile: Qwen36Profile) -> bool:
@@ -2368,7 +2983,8 @@ def _qwen36_health_ok(profile: Qwen36Profile) -> bool:
 
 
 def _qwen36_state(profile: Qwen36Profile) -> PortState:
-    for port in sorted(set(CONFLICT_PORTS) - {profile.port}):
+    ports = QWEN4_CONFLICT_PORTS if profile.requires_qwen4_safety() else CONFLICT_PORTS
+    for port in sorted(set(ports) - {profile.port}):
         if port_state(port).listening:
             raise LauncherError(f"Qwen runtime refused: conflicting listener on port {port}")
     return port_state(profile.port)
@@ -2380,6 +2996,8 @@ def _same_qwen36_listener(profile: Qwen36Profile, state: PortState) -> bool:
 
 
 def _qwen36_owner(profile: Qwen36Profile, state: PortState) -> tuple[int, int]:
+    if profile.engine == "gufo":
+        return _gufo_owner(profile, state)
     if len(state.pids) != 1 or state.addresses != (f"{profile.host}:{profile.port}",):
         raise LauncherError(
             "Qwen runtime refused: listener ownership or loopback binding is ambiguous"
@@ -2399,12 +3017,19 @@ def _qwen36_owner(profile: Qwen36Profile, state: PortState) -> tuple[int, int]:
 
 
 def _start_qwen36(profile: Qwen36Profile) -> tuple[int, int, str]:
+    if profile.engine == "gufo":
+        return _start_gufo(profile)
+    if profile.requires_qwen4_safety():
+        _qwen4_policy_transition()
+        _qwen4_require_nohang()
+        _qwen4_safety_check()
     verify_model_inventory(profile)
     verify_qwen36_runtime(profile)
     state = _qwen36_state(profile)
     if state.listening:
         return (*_qwen36_owner(profile, state), "BORROWED")
-    log = _state_log_path().with_name("qwen36.log")
+    log_name = "qwen4.log" if profile.requires_qwen4_safety() else "qwen36.log"
+    log = _state_log_path().with_name(log_name)
     log.parent.mkdir(parents=True, exist_ok=True)
     controlled = profile.runtime_sha256 is not None or bool(profile.runtime_libraries)
     popen_kwargs: dict[str, Any] = {}
@@ -2423,10 +3048,16 @@ def _start_qwen36(profile: Qwen36Profile) -> tuple[int, int, str]:
         )
     try:
         started_ticks = process_start_ticks(process.pid)
-        if started_ticks is None or not wait_for_health(
-            health_check=lambda: _qwen36_health_ok(profile)
-        ):
+
+        def healthy() -> bool:
+            if profile.requires_qwen4_safety():
+                _qwen4_safety_check()
+            return _qwen36_health_ok(profile)
+
+        if started_ticks is None or not wait_for_health(health_check=healthy):
             raise LauncherError("Qwen runtime start failed: process did not become ready")
+        if profile.requires_qwen4_safety():
+            _qwen4_safety_check()
         pid, ticks = _qwen36_owner(profile, _qwen36_state(profile))
         if (pid, ticks) != (process.pid, started_ticks) or process.poll() is not None:
             raise LauncherError(
@@ -2474,6 +3105,19 @@ def _qwen36_owned_process_match(profile: Qwen36Profile, state: PortState) -> tup
     return pid, ticks
 
 
+def _qwen4_process_gone(pid: int, ticks: int) -> bool:
+    observed = process_start_ticks(pid)
+    if observed is not None:
+        return observed != ticks
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _qwen36_machine(args: argparse.Namespace) -> None:
     if args.command in {"project-profile", "switch-json"}:
         profile = qwen36_profile(args.profile)
@@ -2503,6 +3147,15 @@ def _qwen36_machine(args: argparse.Namespace) -> None:
             finally:
                 signal.signal(signal.SIGTERM, previous_term)
         fields = {"operation": "switch", "ownership": ownership, "endpoint": profile.endpoint()}
+        if profile.requires_qwen4_safety():
+            fields.update(
+                {
+                    "safety_policy": "QWEN4-OPERATIONAL-01",
+                    "policy_transition_sha256": hashlib.sha256(
+                        QWEN4_POLICY_TRANSITION.read_bytes()
+                    ).hexdigest(),
+                }
+            )
     else:
         pid, ticks = args.expected_pid, args.expected_start_ticks
         if args.profile or not args.expected_profile or not pid or not ticks:
@@ -2513,6 +3166,10 @@ def _qwen36_machine(args: argparse.Namespace) -> None:
         with lifecycle_lock():
             state = _qwen36_state(profile)
             if args.command == "verify-json":
+                if profile.requires_qwen4_safety():
+                    _qwen4_policy_transition()
+                    _qwen4_require_nohang()
+                    _qwen4_safety_check()
                 owner = _qwen36_owner(profile, state) if state.listening else None
                 if owner != (pid, ticks):
                     raise LauncherError("Qwen runtime verification refused: receipt is stale")
@@ -2521,21 +3178,48 @@ def _qwen36_machine(args: argparse.Namespace) -> None:
                     "result": "VERIFIED",
                     "endpoint": profile.endpoint(),
                 }
-            else:
-                owner = _qwen36_owned_process_match(profile, state)
-                fields = {"operation": "stop_owned", "result": "NOT_OWNED_OR_REPLACED"}
-                if owner == (pid, ticks):
-                    _signal_verified_process(
-                        pid,
-                        profile,
-                        identity_checker=is_qwen36_process,
-                        expected_start_ticks=ticks,
-                        killer=None,
-                        profile_name=profile.identity,
+                if profile.requires_qwen4_safety():
+                    fields.update(
+                        {
+                            "safety_policy": "QWEN4-OPERATIONAL-01",
+                            "policy_transition_sha256": hashlib.sha256(
+                                QWEN4_POLICY_TRANSITION.read_bytes()
+                            ).hexdigest(),
+                        }
                     )
-                    if not wait_for_port_closed(profile.port):
-                        raise LauncherError("Qwen runtime cleanup failed: port still listening")
-                    fields["result"] = "STOPPED"
+            else:
+                fields = {"operation": "stop_owned", "result": "NOT_OWNED_OR_REPLACED"}
+                if profile.engine == "gufo":
+                    fields["result"] = _gufo_stop_owned(profile, pid, ticks)
+                elif profile.requires_qwen4_safety():
+                    if process_start_ticks(pid) == ticks and is_qwen36_process(pid, profile):
+                        _signal_verified_process(
+                            pid,
+                            profile,
+                            identity_checker=is_qwen36_process,
+                            expected_start_ticks=ticks,
+                            killer=None,
+                            profile_name=profile.identity,
+                        )
+                        if not wait_for_port_closed(profile.port):
+                            raise LauncherError("Qwen runtime cleanup failed: port still listening")
+                        fields["result"] = "STOPPED"
+                    elif _qwen4_process_gone(pid, ticks) and not port_state(profile.port).listening:
+                        fields["result"] = "STOPPED"
+                else:
+                    owner = _qwen36_owned_process_match(profile, state)
+                    if owner == (pid, ticks):
+                        _signal_verified_process(
+                            pid,
+                            profile,
+                            identity_checker=is_qwen36_process,
+                            expected_start_ticks=ticks,
+                            killer=None,
+                            profile_name=profile.identity,
+                        )
+                        if not wait_for_port_closed(profile.port):
+                            raise LauncherError("Qwen runtime cleanup failed: port still listening")
+                        fields["result"] = "STOPPED"
     print(
         json.dumps(
             {
