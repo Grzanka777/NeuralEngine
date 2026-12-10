@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import multiprocessing
 import sys
+from collections.abc import Callable
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType
@@ -197,7 +198,9 @@ def test_health_wait_times_out_without_success() -> None:
     )
 
 
-def test_code_profile_has_only_the_frozen_non_speculative_arguments(tmp_path: Path) -> None:
+def test_code_profile_has_only_the_frozen_non_speculative_arguments(
+    tmp_path: Path,
+) -> None:
     profile = _code_profile(tmp_path)
 
     assert profile.command() == (
@@ -460,7 +463,9 @@ def test_vision_missing_runtime_is_reported_before_launch(tmp_path: Path) -> Non
         )
 
 
-def test_vision_non_executable_runtime_is_reported_before_launch(tmp_path: Path) -> None:
+def test_vision_non_executable_runtime_is_reported_before_launch(
+    tmp_path: Path,
+) -> None:
     profile = _vision_profile(tmp_path)
     with pytest.raises(launcher.LauncherError, match="VISION is UNFILLED"):
         launcher.start_vision(
@@ -843,7 +848,9 @@ def test_switch_stops_old_profile_before_starting_new(tmp_path: Path) -> None:
     assert events == ["stop", "start"]
 
 
-def test_switch_refuses_unknown_state_without_stopping_or_starting(tmp_path: Path) -> None:
+def test_switch_refuses_unknown_state_without_stopping_or_starting(
+    tmp_path: Path,
+) -> None:
     events: list[str] = []
 
     with pytest.raises(launcher.LauncherError, match="current LLM state is UNKNOWN"):
@@ -1309,7 +1316,9 @@ def test_general_refuses_when_port_18084_is_occupied(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("arguments", [["general"], ["start", "general"], ["switch", "general"]])
 def test_retired_general_cli_refuses_before_lifecycle(
-    arguments: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    arguments: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(
         launcher, "lifecycle_lock", lambda: pytest.fail("must refuse before locking")
@@ -1443,17 +1452,28 @@ def test_qwen_projection_and_manifest_mismatch(
 
     profile = launcher.qwen36_profile()
     assert profile.name == "qwen4-primary"
+    assert profile.identity == "QWEN4"
+    assert profile.engine == "gufo"
+    assert profile.gufo is not None
     assert profile.runtime_ctx == profile.client_ctx == 131072
-    assert profile.max_output_tokens == 8192
+    assert profile.max_output_tokens == 16384
+    assert profile.served_identity() == "qwen4"
     assert profile.destination() == {
         "provider": "neuralengine-local",
         "model": "qwen4-35b-a3b-ud-q4-k-xl",
         "api": "openai-completions",
         "base_url": "http://127.0.0.1:18086/v1",
     }
-    assert profile.command()[0] == "/home/grzanka/build/llama-b12981/build/bin/llama-server"
     assert str(profile.model).endswith("/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
-    assert "-md" not in profile.command()
+    assert profile.arguments == ()
+
+    gold = launcher.qwen36_profile("qwen4-gold-lean")
+    assert gold.identity == "QWEN4GOLD"
+    assert gold.engine == "llama-server"
+    assert gold.gufo is None
+    assert gold.command()[0] == "/home/grzanka/build/llama-b12981/build/bin/llama-server"
+    assert str(gold.model).endswith("/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+    assert "-md" not in gold.command()
 
     fallback = launcher.qwen36_profile("current-qwen36")
     assert fallback.name == "current-qwen36"
@@ -1468,17 +1488,26 @@ def test_qwen_projection_and_manifest_mismatch(
     assert str(fallback.model).endswith("/Qwen3.6-35B-A3B-Q6_K.gguf")
 
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
-    manifest["runtime_profiles"][profile.name]["arguments"] += ["--host", "0.0.0.0"]
+    pristine = json.loads(json.dumps(manifest))
+    manifest["runtime_profiles"]["qwen4-gold-lean"]["arguments"] += ["--host", "0.0.0.0"]
     (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     with pytest.raises(launcher.LauncherError, match="runtime arguments"):
+        launcher.qwen36_profile("qwen4-gold-lean")
+
+    pristine["runtime_profiles"]["qwen4-primary"]["runtime"]["image_digest"] = "sha256:" + "0" * 64
+    (tmp_path / "llm-manifest.json").write_text(json.dumps(pristine))
+    with pytest.raises(launcher.LauncherError, match="frozen qualified runtime"):
         launcher.qwen36_profile()
 
 
-def test_qwen_missing_gguf_fails_closed(tmp_path: Path) -> None:
+def test_qwen_missing_gguf_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dataclasses import replace
 
     profile = replace(launcher.qwen36_profile(), model=tmp_path / "missing.gguf")
+    monkeypatch.setattr(launcher, "_qwen4_policy_transition", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_require_nohang", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: None)
     with pytest.raises(launcher.LauncherError, match="regular non-symlink file"):
         launcher._start_qwen36(profile)
 
@@ -1487,7 +1516,7 @@ def test_qwen_missing_gguf_fails_closed(tmp_path: Path) -> None:
 def test_qwen_runtime_identity_is_pinned(monkeypatch: pytest.MonkeyPatch, mismatch: str) -> None:
     import subprocess
 
-    for profile_name in ("current-qwen36", "qwen4-primary"):
+    for profile_name in ("current-qwen36", "qwen4-gold-lean"):
         profile = launcher.qwen36_profile(profile_name)
 
         def probe(
@@ -1510,7 +1539,7 @@ def test_qwen_runtime_identity_is_pinned(monkeypatch: pytest.MonkeyPatch, mismat
             return subprocess.CompletedProcess(command, 0, result, "")
 
         monkeypatch.setattr(launcher.subprocess, "run", probe)
-        if profile_name == "qwen4-primary":
+        if profile_name == "qwen4-gold-lean":
             monkeypatch.setattr(launcher, "_verify_runtime_libraries", lambda *_a: None)
             monkeypatch.setattr(launcher, "_controlled_runtime_dir", lambda p: p.runtime.parent)
         with pytest.raises(launcher.LauncherError, match="identity mismatch|Vulkan device"):
@@ -1595,6 +1624,8 @@ def test_qwen_start_borrow_verify_and_owned_cleanup(
     for ownership in ("STARTED", "BORROWED"):
         assert launcher.main(["switch-json", profile.name]) == 0
         receipt = json.loads(capsys.readouterr().out)
+        assert receipt["api_version"] == 1
+        assert receipt["operation"] == "switch"
         assert receipt["ownership"] == ownership
         assert receipt["endpoint"] == profile.endpoint()
         assert (receipt["pid"], receipt["process_start_ticks"]) == (123, 456)
@@ -1602,12 +1633,21 @@ def test_qwen_start_borrow_verify_and_owned_cleanup(
 
     identity = ["--expected-profile", profile.identity, "--expected-pid", "123"]
     assert launcher.main(["verify-json", *identity, "--expected-start-ticks", "456"]) == 0
-    assert json.loads(capsys.readouterr().out)["result"] == "VERIFIED"
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["api_version"] == 1
+    assert verified["operation"] == "verify"
+    assert verified["result"] == "VERIFIED"
     assert launcher.main(["stop-owned-json", *identity, "--expected-start-ticks", "999"]) == 0
-    assert json.loads(capsys.readouterr().out)["result"] == "NOT_OWNED_OR_REPLACED"
+    refused = json.loads(capsys.readouterr().out)
+    assert refused["api_version"] == 1
+    assert refused["operation"] == "stop_owned"
+    assert refused["result"] == "NOT_OWNED_OR_REPLACED"
     assert signals == []
     assert launcher.main(["stop-owned-json", *identity, "--expected-start-ticks", "456"]) == 0
-    assert json.loads(capsys.readouterr().out)["result"] == "STOPPED"
+    stopped = json.loads(capsys.readouterr().out)
+    assert stopped["api_version"] == 1
+    assert stopped["operation"] == "stop_owned"
+    assert stopped["result"] == "STOPPED"
     assert signals == [(123, 456)]
 
 
@@ -1651,15 +1691,39 @@ def test_qwen4_active_manifest_and_qwen36_fallback_valid() -> None:
     active = launcher.qwen36_profile()
     assert active.name == "qwen4-primary"
     assert active.identity == "QWEN4"
+    assert active.engine == "gufo"
     assert active.runtime_ctx == active.client_ctx == 131072
-    assert active.max_output_tokens == 8192
+    assert active.max_output_tokens == 16384
     assert len(active.shards) == 2
-    assert active.runtime_sha256 is not None
-    assert len(active.runtime_libraries) == 8
-    assert active.command() == (
+    assert active.runtime_sha256 is None
+    assert active.runtime_libraries == ()
+    assert active.gufo is not None
+    assert active.gufo.image == launcher.QWEN4_GUFO_IMAGE
+    assert active.gufo.image_digest == launcher.QWEN4_GUFO_IMAGE_DIGEST
+    assert active.gufo.container_name == launcher.QWEN4_GUFO_CONTAINER_NAME
+    assert active.gufo.drafter == launcher.QWEN4_GUFO_DRAFTER
+    assert active.gufo.drafter_sha256 == launcher.QWEN4_GUFO_DRAFTER_SHA256
+    assert active.served_identity() == "qwen4"
+    assert launcher._gufo_command(active.gufo, "a" * 64, Path("qwen4-gufo.cid"))[0:3] == (
+        "podman",
+        "run",
+        "--rm",
+    )
+
+    gold = launcher.qwen36_profile("qwen4-gold-lean")
+    assert gold.identity == "QWEN4GOLD"
+    assert gold.engine == "llama-server"
+    assert gold.max_output_tokens == 8192
+    assert gold.runtime_sha256 is not None
+    assert len(gold.runtime_libraries) == 8
+    assert gold.command() == (
         "/home/grzanka/build/llama-b12981/build/bin/llama-server",
         "-m",
         "/models/gguf/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18086",
         "-dev",
         "Vulkan0",
         "-ngl",
@@ -1667,9 +1731,9 @@ def test_qwen4_active_manifest_and_qwen36_fallback_valid() -> None:
         "-c",
         "131072",
         "-b",
-        "1024",
+        "2048",
         "-ub",
-        "512",
+        "1024",
         "-fa",
         "on",
         "--jinja",
@@ -1681,10 +1745,20 @@ def test_qwen4_active_manifest_and_qwen36_fallback_valid() -> None:
         "draft-mtp",
         "--spec-draft-n-max",
         "2",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "18086",
+        "-lm",
+        "mmap",
+        "-lzm",
+        "on",
+        "--cache-ram",
+        "0",
+        "--ctx-checkpoints",
+        "0",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-lv",
+        "4",
     )
 
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
@@ -1693,6 +1767,10 @@ def test_qwen4_active_manifest_and_qwen36_fallback_valid() -> None:
         == "OPTIONAL_MANUAL_QWEN36"
     )
     assert manifest["runtime_profiles"]["qwen4-primary"]["selection_status"] == "ACTIVE_QWEN4"
+    assert (
+        manifest["runtime_profiles"]["qwen4-gold-lean"]["selection_status"]
+        == "OPTIONAL_MANUAL_GOLD_LEAN"
+    )
     assert manifest["roles"]["LOCAL_GENERAL"]["current_deployment_profile"] == "qwen4-primary"
     assert manifest["clients"]["pi"]["role_profiles"]["GENERAL"] == "qwen4-primary"
     assert manifest["clients"]["pi"]["local_profiles"] == ["qwen4-primary"]
@@ -1709,7 +1787,7 @@ def test_qwen4_split_shard_verification(tmp_path: Path) -> None:
     s1.write_bytes(b1)
     s2.write_bytes(b2)
 
-    base = launcher.qwen36_profile("qwen4-primary")
+    base = launcher.qwen36_profile("qwen4-gold-lean")
     shards = (
         launcher.GgufShard(1, s1, len(b1), sha256(b1).hexdigest(), 3),
         launcher.GgufShard(2, s2, len(b2), sha256(b2).hexdigest(), 3),
@@ -1745,14 +1823,20 @@ def test_qwen4_split_shard_verification(tmp_path: Path) -> None:
     # Mismatched discovered shard filename fails
     wrong_s2 = tmp_path / "other-00002-of-00002.gguf"
     wrong_s2.write_bytes(b2)
-    wrong_shards = (shards[0], launcher.GgufShard(2, wrong_s2, len(b2), sha256(b2).hexdigest(), 3))
+    wrong_shards = (
+        shards[0],
+        launcher.GgufShard(2, wrong_s2, len(b2), sha256(b2).hexdigest(), 3),
+    )
     with pytest.raises(launcher.LauncherError, match="discovered split path"):
         launcher.verify_model_inventory(replace(prof, shards=wrong_shards))
 
     # Inconsistent split metadata in second shard fails
     bad_b2 = _make_gguf_bytes(1, {"split.no": 1, "split.count": 3, "split.tensors.count": 912})
     s2.write_bytes(bad_b2)
-    bad_shards = (shards[0], launcher.GgufShard(2, s2, len(bad_b2), sha256(bad_b2).hexdigest(), 3))
+    bad_shards = (
+        shards[0],
+        launcher.GgufShard(2, s2, len(bad_b2), sha256(bad_b2).hexdigest(), 3),
+    )
     with pytest.raises(launcher.LauncherError, match="inconsistent split metadata"):
         launcher.verify_model_inventory(replace(prof, shards=bad_shards))
 
@@ -1783,20 +1867,20 @@ def test_qwen4_duplicate_or_inconsistent_shards_rejected(
     (tmp_path / "llm-manifest.json").write_text(json.dumps(bad_manifest))
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     with pytest.raises(launcher.LauncherError, match="shard"):
-        launcher.qwen36_profile("qwen4-primary")
+        launcher.qwen36_profile("qwen4-gold-lean")
 
     # Inconsistent index
     bad_manifest2 = json.loads(json.dumps(manifest))
     bad_manifest2["models"]["qwen4-ud-q4-k-xl"]["shards"][1]["index"] = 3
     (tmp_path / "llm-manifest.json").write_text(json.dumps(bad_manifest2))
     with pytest.raises(launcher.LauncherError, match="shard"):
-        launcher.qwen36_profile("qwen4-primary")
+        launcher.qwen36_profile("qwen4-gold-lean")
 
     # Null shards entry in manifest
     bad_manifest3 = json.loads(json.dumps(manifest))
     bad_manifest3["models"]["qwen4-ud-q4-k-xl"]["shards"] = None
     (tmp_path / "llm-manifest.json").write_text(json.dumps(bad_manifest3))
-    prof_null = launcher.qwen36_profile("qwen4-primary")
+    prof_null = launcher.qwen36_profile("qwen4-gold-lean")
     assert prof_null.shards == ()
 
     # Orphan split.tensors.count without split.count/split.no is still treated as split & rejected
@@ -1807,7 +1891,7 @@ def test_qwen4_duplicate_or_inconsistent_shards_rejected(
     from hashlib import sha256
 
     orphan_prof = replace(
-        launcher.qwen36_profile("qwen4-primary"),
+        launcher.qwen36_profile("qwen4-gold-lean"),
         model=orphan_split,
         model_size_bytes=len(orphan_bytes),
         model_sha256=sha256(orphan_bytes).hexdigest(),
@@ -1831,7 +1915,7 @@ def test_qwen4_runtime_dependency_integrity_and_controlled_env(
     rt.write_bytes(rt_bytes)
     rt_hash = sha256(rt_bytes).hexdigest()
 
-    base = launcher.qwen36_profile("qwen4-primary")
+    base = launcher.qwen36_profile("qwen4-gold-lean")
     libs: list[Any] = []
     ld_lines = ["\tlinux-vdso.so.1 (0x00007f00)"]
     for lib in base.runtime_libraries:
@@ -1980,7 +2064,7 @@ def test_qwen3_profile_identity_unambiguous(
 
     # Duplicate identity involving active profile must fail rather than prefer active
     dup = json.loads(json.dumps(manifest))
-    dup["runtime_profiles"]["qwen4-primary"]["legacy_identity"] = "QWEN36"
+    dup["runtime_profiles"]["qwen4-gold-lean"]["legacy_identity"] = "QWEN36"
     (tmp_path / "llm-manifest.json").write_text(json.dumps(dup))
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     with pytest.raises(launcher.LauncherError, match="found 2"):
@@ -2013,6 +2097,7 @@ def test_qwen_profile_by_identity_uses_single_manifest_snapshot(
     assert reads == 1
     assert profile.name == "qwen4-primary"
     assert profile.identity == "QWEN4"
+    assert profile.engine == "gufo"
     assert (
         json.loads(manifest_bytes)["runtime_profiles"]["qwen4-primary"]["legacy_identity"]
         == "QWEN4"
@@ -2041,11 +2126,11 @@ def test_qwen4_context_budget_validation(
 
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
     fn = cast(Callable[[dict[str, object]], None], mutator)
-    fn(manifest["runtime_profiles"]["qwen4-primary"])
+    fn(manifest["runtime_profiles"]["qwen4-gold-lean"])
     (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     with pytest.raises(launcher.LauncherError, match="context budget|max_output_tokens|unsafe"):
-        launcher.qwen36_profile("qwen4-primary")
+        launcher.qwen36_profile("qwen4-gold-lean")
 
 
 @pytest.mark.parametrize(
@@ -2056,7 +2141,14 @@ def test_qwen4_context_budget_validation(
         ["--spec-draft-n-max", "2"],
         ["--spec-type", "ngram-simple", "--spec-draft-n-max", "2"],
         ["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"],
-        ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--spec-type", "draft-mtp"],
+        [
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft-n-max",
+            "2",
+            "--spec-type",
+            "draft-mtp",
+        ],
         ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--unexpected", "1"],
     ],
 )
@@ -2068,14 +2160,14 @@ def test_qwen4_mtp_argument_validation(
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
     base_args = [
         arg
-        for arg in manifest["runtime_profiles"]["qwen4-primary"]["arguments"]
+        for arg in manifest["runtime_profiles"]["qwen4-gold-lean"]["arguments"]
         if arg not in {"--spec-type", "draft-mtp", "--spec-draft-n-max", "2"}
     ]
-    manifest["runtime_profiles"]["qwen4-primary"]["arguments"] = base_args + bad_args
+    manifest["runtime_profiles"]["qwen4-gold-lean"]["arguments"] = base_args + bad_args
     (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     with pytest.raises(launcher.LauncherError, match="runtime arguments"):
-        launcher.qwen36_profile("qwen4-primary")
+        launcher.qwen36_profile("qwen4-gold-lean")
 
 
 def test_qwen4_malformed_jinja_ordering_rejected(
@@ -2085,7 +2177,7 @@ def test_qwen4_malformed_jinja_ordering_rejected(
 
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
     # Place --jinja right after -m so it would masquerade as -m's value if stripped blindly
-    manifest["runtime_profiles"]["qwen4-primary"]["arguments"] = [
+    manifest["runtime_profiles"]["qwen4-gold-lean"]["arguments"] = [
         "-m",
         "--jinja",
         "{model_path}",
@@ -2117,7 +2209,7 @@ def test_qwen4_malformed_jinja_ordering_rejected(
     (tmp_path / "llm-manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     with pytest.raises(launcher.LauncherError, match="malformed value|runtime arguments"):
-        launcher.qwen36_profile("qwen4-primary")
+        launcher.qwen36_profile("qwen4-gold-lean")
 
 
 def test_qwen_project_profile_qwen4_primary(capsys: pytest.CaptureFixture[str]) -> None:
@@ -2125,9 +2217,9 @@ def test_qwen_project_profile_qwen4_primary(capsys: pytest.CaptureFixture[str]) 
     import shutil
     import subprocess
 
-    assert launcher.main(["project-profile", "qwen4-primary"]) == 0
+    assert launcher.main(["project-profile", "qwen4-gold-lean"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["profile"] == "qwen4-primary"
+    assert doc["profile"] == "qwen4-gold-lean"
     assert doc["runtime_ctx"] == doc["client_effective_ctx"] == 131072
     assert doc["max_output_tokens"] == 8192
     assert doc["runtime_ctx"] - doc["max_output_tokens"] == 122880
@@ -2136,7 +2228,7 @@ def test_qwen_project_profile_qwen4_primary(capsys: pytest.CaptureFixture[str]) 
     node = shutil.which("node")
     assert node is not None
     manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
-    manifest["clients"]["pi"]["local_profiles"] = ["qwen4-primary"]
+    manifest["clients"]["pi"]["local_profiles"] = ["qwen4-gold-lean"]
     projection_path = launcher.ROOT / "integrations/pi/extensions/local-model-projection.ts"
     script = (
         f"import {{ projectLocalModels }} from {json.dumps(projection_path.as_uri())};"
@@ -2162,7 +2254,7 @@ def test_qwen_loaded_model_identity_check_and_legacy_preservation(
 ) -> None:
     import json
 
-    q4 = launcher.qwen36_profile("qwen4-primary")
+    q4 = launcher.qwen36_profile("qwen4-gold-lean")
     q36 = launcher.qwen36_profile("current-qwen36")
 
     class FakeResp:
@@ -2276,46 +2368,689 @@ def test_qwen_loaded_model_identity_check_and_legacy_preservation(
     assert launcher._qwen36_health_ok(q36) is True
 
 
-def test_qwen_stop_owned_succeeds_even_when_unready(
+def test_qwen4_policy_transition_validates_preserved_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import json
+
+    stop_path = tmp_path / "STOP.json"
+    stop_bytes = b'{"state":"STOP","reason":"historical"}\n'
+    stop_path.write_bytes(stop_bytes)
+    preserve = [
+        "Nohang active",
+        "GPU temperature at or below 80 C",
+        "maximum one active local inference runtime",
+        "verified process identity and ownership",
+        "loopback-only API",
+        "OOM and runtime-failure handling",
+        "MemAvailable at or above 20 percent",
+        "bounded startup and request execution",
+        "safe cancellation and owned-process termination",
+        "no automatic restart after failure",
+    ]
+    transition = {
+        "task_id": "QWEN4-RESTORE-01",
+        "authorization": "explicit operator authorization",
+        "preserved_stop": {
+            "path": str(stop_path),
+            "sha256": hashlib.sha256(stop_bytes).hexdigest(),
+            "reason": "historical",
+            "state": "STOP",
+        },
+        "effective_policy": {
+            "id": "QWEN4-OPERATIONAL-01",
+            "preserve": preserve,
+            "diagnostic_only": ["PSI", "process VmSwap", "physical zram growth"],
+        },
+        "stop_latch_modified": False,
+        "gold_packages_modified": False,
+    }
+    transition_path = tmp_path / "POLICY-TRANSITION.json"
+    transition_path.write_text(json.dumps(transition))
+    monkeypatch.setattr(launcher, "QWEN4_POLICY_STOP", stop_path)
+    monkeypatch.setattr(launcher, "QWEN4_POLICY_TRANSITION", transition_path)
+    launcher._qwen4_policy_transition()
+    assert stop_path.read_bytes() == stop_bytes
+    stop_path.write_bytes(b'{"state":"STOP","reason":"changed"}\n')
+    with pytest.raises(launcher.LauncherError, match="policy transition"):
+        launcher._qwen4_policy_transition()
+
+
+def test_qwen4_policy_sample_enforces_memory_and_temperature() -> None:
+    sample = launcher._qwen4_policy_sample("MemTotal: 1000 kB\nMemAvailable: 200 kB\n", 80_000)
+    assert sample == {"mem_total_kib": 1000, "mem_available_kib": 200, "gpu_temp_mc": 80_000}
+    with pytest.raises(launcher.LauncherError, match="20 percent"):
+        launcher._qwen4_policy_sample("MemTotal: 1000 kB\nMemAvailable: 199 kB\n", 80_000)
+    with pytest.raises(launcher.LauncherError, match="above 80 C"):
+        launcher._qwen4_policy_sample("MemTotal: 1000 kB\nMemAvailable: 200 kB\n", 80_001)
+    with pytest.raises(launcher.LauncherError, match="memory telemetry is invalid"):
+        launcher._qwen4_policy_sample("MemTotal: broken kB\n", 50_000)
+
+
+def test_qwen4_gufo_frozen_argv_matches_qualified_evidence() -> None:
+    import json
+
+    path = Path(__file__).parents[1] / "tests/fixtures/qwen4/engine-02b-argv.json"
+    assert list(launcher.QWEN4_GUFO_QUALIFIED_ARGV) == json.loads(path.read_text())
+    assert launcher.QWEN4_GUFO_IMAGE_DIGEST == (
+        "sha256:5879bce86eafb25d8fcd2e60098461487b44084f5d31fd932ebf772038e7afec"
+    )
+    assert launcher.QWEN4_GUFO_DRAFTER_SHA256 == (
+        "b35fce58d49dcfea1d8eb4907b2a7791d4fed3de5f309113b95b81613ca590dc"
+    )
+
+
+def test_gufo_image_inspection_rejects_missing_or_wrong_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outputs = iter(
+        [
+            launcher.subprocess.CompletedProcess(
+                [], 0, f"{'a' * 64} {launcher.QWEN4_GUFO_IMAGE_DIGEST}"
+            ),
+            launcher.subprocess.CompletedProcess([], 0, f"{'a' * 64} sha256:{'b' * 64}"),
+            launcher.subprocess.CompletedProcess([], 1, ""),
+        ]
+    )
+    commands: list[list[str]] = []
+
+    def run(args: list[str], **_kwargs: object) -> object:
+        commands.append(args)
+        return next(outputs)
+
+    runtime = launcher.GufoRuntime(
+        launcher.QWEN4_GUFO_IMAGE,
+        launcher.QWEN4_GUFO_IMAGE_DIGEST,
+        launcher.QWEN4_GUFO_CONTAINER_NAME,
+        launcher.QWEN4_GUFO_DRAFTER,
+        launcher.QWEN4_GUFO_DRAFTER_SHA256,
+    )
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    assert launcher._verified_gufo_image_id(runtime) == "a" * 64
+    for _ in range(2):
+        with pytest.raises(launcher.LauncherError, match="qualified digest"):
+            launcher._verified_gufo_image_id(runtime)
+    assert all(command[:3] == ["podman", "image", "inspect"] for command in commands)
+
+
+def test_gufo_command_binds_identity_without_changing_qualified_runtime() -> None:
+    runtime = launcher.GufoRuntime(
+        launcher.QWEN4_GUFO_IMAGE,
+        launcher.QWEN4_GUFO_IMAGE_DIGEST,
+        launcher.QWEN4_GUFO_CONTAINER_NAME,
+        launcher.QWEN4_GUFO_DRAFTER,
+        launcher.QWEN4_GUFO_DRAFTER_SHA256,
+    )
+    args = list(launcher._gufo_command(runtime, "a" * 64, Path("qwen4-gufo.cid")))
+    assert args[args.index("--name") + 1] == "neuralengine-qwen4-gufo"
+    assert args[args.index("--reasoning-budget") + 1] == str(launcher.QWEN4_GUFO_REASONING_BUDGET)
+    assert str(runtime.container_name) == "neuralengine-qwen4-gufo"
+    assert args[args.index("--cidfile") + 1] == "qwen4-gufo.cid"
+    assert args.index("--cidfile") < args.index("a" * 64)
+    args[args.index("neuralengine-qwen4-gufo")] = "engine02b-gufo-owned"
+    args[args.index("a" * 64)] = launcher.QWEN4_GUFO_IMAGE
+    args[args.index("--reasoning-budget") + 1] = "512"
+    cidfile_index = args.index("--cidfile")
+    del args[cidfile_index : cidfile_index + 2]
+    assert args == list(launcher.QWEN4_GUFO_QUALIFIED_ARGV)
+    assert launcher.QWEN4_GUFO_REASONING_BUDGET == 4096
+    with pytest.raises(launcher.LauncherError, match="image ID"):
+        launcher._gufo_command(runtime, "bad", Path("qwen4-gufo.cid"))
+
+
+def test_qwen4_candidate_output_contract_is_per_profile() -> None:
+    import copy
+    import json
+
+    manifest = json.loads((launcher.ROOT / "llm-manifest.json").read_bytes())
+    primary = launcher._qwen36_profile_from_manifest(copy.deepcopy(manifest), "qwen4-primary")
+    assert primary.max_output_tokens == 16384
+    gold = launcher._qwen36_profile_from_manifest(copy.deepcopy(manifest), "qwen4-gold-lean")
+    assert gold.max_output_tokens == 8192
+    wrong_primary = copy.deepcopy(manifest)
+    wrong_primary["runtime_profiles"]["qwen4-primary"]["max_output_tokens"] = 8192
+    with pytest.raises(launcher.LauncherError, match="qualified 131072-token contract"):
+        launcher._qwen36_profile_from_manifest(wrong_primary, "qwen4-primary")
+    wrong_gold = copy.deepcopy(manifest)
+    wrong_gold["runtime_profiles"]["qwen4-gold-lean"]["max_output_tokens"] = 16384
+    with pytest.raises(launcher.LauncherError, match="qualified 131072-token contract"):
+        launcher._qwen36_profile_from_manifest(wrong_gold, "qwen4-gold-lean")
+
+
+def test_gufo_drafter_requires_exact_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    drafter = tmp_path / "draft.gguf"
+    drafter.write_bytes(b"synthetic-drafter")
+
+    def runtime_for(path: Path) -> Any:
+        return launcher.GufoRuntime(
+            launcher.QWEN4_GUFO_IMAGE,
+            launcher.QWEN4_GUFO_IMAGE_DIGEST,
+            launcher.QWEN4_GUFO_CONTAINER_NAME,
+            path,
+            hashlib.sha256(b"synthetic-drafter").hexdigest(),
+        )
+
+    launcher._verify_gufo_drafter(runtime_for(drafter))
+    drafter.write_bytes(b"changed")
+    with pytest.raises(launcher.LauncherError, match="SHA-256 mismatch"):
+        launcher._verify_gufo_drafter(runtime_for(drafter))
+    link = tmp_path / "link.gguf"
+    link.symlink_to(drafter)
+    with pytest.raises(launcher.LauncherError, match="non-symlink"):
+        launcher._verify_gufo_drafter(runtime_for(link))
+
+
+def test_gufo_requires_rootless_podman(monkeypatch: pytest.MonkeyPatch) -> None:
+    outputs = iter(
+        [
+            launcher.subprocess.CompletedProcess([], 0, "true\n"),
+            launcher.subprocess.CompletedProcess([], 0, "false\n"),
+            launcher.subprocess.CompletedProcess([], 1, ""),
+        ]
+    )
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *_args, **_kwargs: next(outputs))
+    launcher._require_rootless_podman()
+    for _ in range(2):
+        with pytest.raises(launcher.LauncherError, match="rootless Podman"):
+            launcher._require_rootless_podman()
+
+
+def test_qwen4_requires_nohang(monkeypatch: pytest.MonkeyPatch) -> None:
+    results = iter((0, 3))
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(command: list[str], **kwargs: object) -> object:
+        calls.append((command, kwargs))
+        return launcher.subprocess.CompletedProcess([], next(results))
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    launcher._qwen4_require_nohang()
+    with pytest.raises(launcher.LauncherError, match="nohang-desktop.service"):
+        launcher._qwen4_require_nohang()
+    expected_call = (
+        ["systemctl", "is-active", "--quiet", "nohang-desktop.service"],
+        {"capture_output": True, "check": False, "timeout": 5},
+    )
+    assert calls == [expected_call, expected_call]
+
+
+def test_gufo_owner_binds_container_process_and_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = launcher.qwen36_profile()
+    assert profile.gufo is not None
+    state = launcher.PortState(True, (777,), (f"{profile.host}:{profile.port}",))
+    monkeypatch.setattr(launcher, "_verified_gufo_image_id", lambda _runtime: "a" * 64)
+    monkeypatch.setattr(launcher, "_gufo_process_ok", lambda pid, _p: pid == 777)
+    monkeypatch.setattr(launcher, "_qwen36_health_ok", lambda _p: True)
+    monkeypatch.setattr(launcher, "_gufo_container_state", lambda _p: (777, 888, "d" * 64))
+    monkeypatch.setattr(
+        launcher,
+        "_gufo_container",
+        lambda _p: {"Id": "d" * 64, "Image": "a" * 64, "State": {"Running": True}},
+    )
+    assert launcher._gufo_owner(profile, state) == (777, 888)
+
+    mutators: tuple[Callable[[], None], ...] = (
+        lambda: monkeypatch.setattr(
+            launcher,
+            "_gufo_container",
+            lambda _p: {"Id": "d" * 64, "Image": "b" * 64, "State": {"Running": True}},
+        ),
+        lambda: monkeypatch.setattr(
+            launcher, "_gufo_container_state", lambda _p: (999, 888, "d" * 64)
+        ),
+        lambda: monkeypatch.setattr(
+            launcher,
+            "_gufo_container",
+            lambda _p: {"Id": "e" * 64, "Image": "a" * 64, "State": {"Running": True}},
+        ),
+        lambda: monkeypatch.setattr(launcher, "_gufo_process_ok", lambda pid, _p: False),
+        lambda: monkeypatch.setattr(launcher, "_qwen36_health_ok", lambda _p: False),
+    )
+    for mutate in mutators:
+        monkeypatch.undo()
+        monkeypatch.setattr(launcher, "_verified_gufo_image_id", lambda _runtime: "a" * 64)
+        monkeypatch.setattr(launcher, "_gufo_process_ok", lambda pid, _p: pid == 777)
+        monkeypatch.setattr(launcher, "_qwen36_health_ok", lambda _p: True)
+        monkeypatch.setattr(launcher, "_gufo_container_state", lambda _p: (777, 888, "d" * 64))
+        monkeypatch.setattr(
+            launcher,
+            "_gufo_container",
+            lambda _p: {"Id": "d" * 64, "Image": "a" * 64, "State": {"Running": True}},
+        )
+        mutate()
+        with pytest.raises(launcher.LauncherError, match="Gufo runtime refused"):
+            launcher._gufo_owner(profile, state)
+
+    with pytest.raises(launcher.LauncherError, match="ambiguous"):
+        launcher._gufo_owner(profile, launcher.PortState(True, (777,), ("0.0.0.0:18086",)))
+
+
+def test_gufo_stop_owned_only_stops_the_receipted_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = launcher.qwen36_profile()
+    commands: list[list[str]] = []
+    containers: list[dict[str, object] | None] = [
+        {"Id": "c" * 64, "State": {"Running": True, "Pid": 321}}
+    ]
+
+    monkeypatch.setattr(launcher, "process_start_ticks", lambda pid: 654 if pid == 321 else None)
+    monkeypatch.setattr(launcher, "_gufo_container", lambda _p: containers[0])
+
+    def run(command: list[str], **_kwargs: object) -> object:
+        commands.append(command)
+        containers[0] = None
+        return launcher.subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(launcher, "wait_for_port_closed", lambda _port: True)
+    monkeypatch.setattr(launcher, "port_state", lambda _port: launcher.PortState(False))
+
+    assert launcher._gufo_stop_owned(profile, 321, 654) == "STOPPED"
+    assert commands == [["podman", "stop", "--time", "30", "c" * 64]]
+
+    assert launcher._gufo_stop_owned(profile, 321, 654) == "STOPPED"
+    assert len(commands) == 1
+
+    containers[0] = {"Id": "c" * 64, "State": {"Running": True, "Pid": 321}}
+    assert launcher._gufo_stop_owned(profile, 321, 999) == "NOT_OWNED_OR_REPLACED"
+
+    containers[0] = None
+    monkeypatch.setattr(launcher, "port_state", lambda _port: launcher.PortState(True, (321,)))
+    with pytest.raises(launcher.LauncherError, match="without the owned container"):
+        launcher._gufo_stop_owned(profile, 321, 654)
+
+
+def test_gufo_stop_owned_never_stops_same_name_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = launcher.qwen36_profile()
+    assert profile.gufo is not None
+    old_id, new_id = "a" * 64, "b" * 64
+    registry: dict[str, dict[str, object]] = {old_id: {"State": {"Running": True, "Pid": 321}}}
+    commands: list[list[str]] = []
+
+    def container_by_name(_profile: object) -> dict[str, object] | None:
+        for container_id, record in registry.items():
+            return {"Id": container_id, **record}
+        return None
+
+    def run(command: list[str], **_kwargs: object) -> object:
+        commands.append(command)
+        registry.clear()
+        registry[new_id] = {"State": {"Running": True, "Pid": 999}}
+        target = command[-1]
+        if target == profile.gufo.container_name:
+            del registry[new_id]
+            return launcher.subprocess.CompletedProcess(command, 0, "", "")
+        if target in registry:
+            del registry[target]
+            return launcher.subprocess.CompletedProcess(command, 0, "", "")
+        return launcher.subprocess.CompletedProcess(command, 1, "", "no such container")
+
+    monkeypatch.setattr(launcher, "process_start_ticks", lambda pid: 654 if pid == 321 else None)
+    monkeypatch.setattr(launcher, "_gufo_container", container_by_name)
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(launcher, "wait_for_port_closed", lambda _port: True)
+    monkeypatch.setattr(launcher, "port_state", lambda _port: launcher.PortState(False))
+
+    with pytest.raises(launcher.LauncherError, match="Gufo cleanup failed"):
+        launcher._gufo_stop_owned(profile, 321, 654)
+    assert commands == [["podman", "stop", "--time", "30", old_id]]
+    assert list(registry) == [new_id]
+
+
+@pytest.mark.parametrize(
+    "container",
+    [
+        {"State": {"Running": True, "Pid": 321}},
+        {"Id": "not-an-id", "State": {"Running": True, "Pid": 321}},
+        {"Id": 123, "State": {"Running": True, "Pid": 321}},
+        {"Id": "A" * 64, "State": {"Running": True, "Pid": 321}},
+        {"Id": "a" * 63, "State": {"Running": True, "Pid": 321}},
+    ],
+)
+def test_gufo_container_state_fails_closed_on_invalid_id(
+    monkeypatch: pytest.MonkeyPatch, container: dict[str, object]
+) -> None:
+    profile = launcher.qwen36_profile()
+    monkeypatch.setattr(launcher, "_gufo_container", lambda _p: container)
+    monkeypatch.setattr(launcher, "process_start_ticks", lambda _pid: 654)
+    with pytest.raises(launcher.LauncherError, match="identity is unavailable or malformed"):
+        launcher._gufo_container_state(profile)
+
+
+def test_gufo_stop_owned_fails_closed_without_stop_on_invalid_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = launcher.qwen36_profile()
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        launcher,
+        "_gufo_container",
+        lambda _p: {"Id": "bad", "State": {"Running": True, "Pid": 321}},
+    )
+    monkeypatch.setattr(launcher, "process_start_ticks", lambda _pid: 654)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda command, **_k: commands.append(command))
+    with pytest.raises(launcher.LauncherError, match="identity is unavailable or malformed"):
+        launcher._gufo_stop_owned(profile, 321, 654)
+    assert commands == []
+
+
+def test_gufo_start_borrows_a_verified_container_and_refuses_foreign_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile = launcher.qwen36_profile()
+    state = launcher.PortState(True, (777,), (f"{profile.host}:{profile.port}",))
+    monkeypatch.setattr(launcher, "_qwen4_policy_transition", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_require_nohang", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: {})
+    monkeypatch.setattr(launcher, "verify_model_inventory", lambda _p: None)
+    monkeypatch.setattr(launcher, "_require_rootless_podman", lambda: None)
+    monkeypatch.setattr(launcher, "_verified_gufo_image_id", lambda _runtime: "a" * 64)
+    monkeypatch.setattr(launcher, "_verify_gufo_drafter", lambda _runtime: None)
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _p: state)
+    monkeypatch.setattr(launcher, "_gufo_owner", lambda _p, _s: (777, 888))
+    assert launcher._start_gufo(profile) == (777, 888, "BORROWED")
+
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _p: launcher.PortState(False))
+    monkeypatch.setattr(launcher, "_gufo_container", lambda _p: {"State": {"Running": False}})
+    with pytest.raises(launcher.LauncherError, match="non-running container"):
+        launcher._start_gufo(profile)
+
+
+def test_gufo_start_cleans_up_when_readiness_never_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = launcher.qwen36_profile()
+    removed: list[str] = []
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(launcher, "_qwen4_policy_transition", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_require_nohang", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: {})
+    monkeypatch.setattr(launcher, "verify_model_inventory", lambda _p: None)
+    monkeypatch.setattr(launcher, "_require_rootless_podman", lambda: None)
+    monkeypatch.setattr(launcher, "_verified_gufo_image_id", lambda _runtime: "a" * 64)
+    monkeypatch.setattr(launcher, "_verify_gufo_drafter", lambda _runtime: None)
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _p: launcher.PortState(False))
+    monkeypatch.setattr(launcher, "_gufo_container", lambda _p: None)
+    monkeypatch.setattr(launcher, "wait_for_health", lambda **_kwargs: False)
+    monkeypatch.setattr(launcher, "_remove_gufo_container", lambda p, cid: removed.append(cid))
+
+    class FakeProcess:
+        pid = 4242
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *_a, **_k: FakeProcess())
+    monkeypatch.setattr(launcher, "_terminate_started_process", lambda _p: None)
+    with pytest.raises(launcher.LauncherError, match="did not become ready"):
+        launcher._start_gufo(profile)
+    # FakeProcess never writes a cidfile: no creation identity, so rollback
+    # receives None and must not fall back to the mutable container name.
+    assert removed == [None]
+
+
+def _run_gufo_start_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    cidfile_value: str | None,
+    rm_returncode: int = 0,
+    rm_stderr: str = "",
+) -> tuple[list[list[str]], list[bool], int]:
+    from types import SimpleNamespace
+
+    profile = launcher.qwen36_profile()
+    commands: list[list[str]] = []
+    terminated: list[bool] = []
+    container_lookups = {"count": 0}
+
+    def fake_container(_profile: object) -> None:
+        container_lookups["count"] += 1
+        return None
+
+    class FakeProcess:
+        pid = 4242
+
+        def poll(self) -> int:
+            return 0
+
+    def fake_popen(command: tuple[str, ...], **_kwargs: object) -> FakeProcess:
+        if cidfile_value is not None:
+            cidfile = Path(command[command.index("--cidfile") + 1])
+            cidfile.write_text(cidfile_value + "\n", encoding="utf-8")
+        return FakeProcess()
+
+    def fake_run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(returncode=rm_returncode, stdout="", stderr=rm_stderr)
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(launcher, "_qwen4_policy_transition", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_require_nohang", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: {})
+    monkeypatch.setattr(launcher, "verify_model_inventory", lambda _p: None)
+    monkeypatch.setattr(launcher, "_require_rootless_podman", lambda: None)
+    monkeypatch.setattr(launcher, "_verified_gufo_image_id", lambda _runtime: "a" * 64)
+    monkeypatch.setattr(launcher, "_verify_gufo_drafter", lambda _runtime: None)
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _p: launcher.PortState(False))
+    monkeypatch.setattr(launcher, "_gufo_container", fake_container)
+    monkeypatch.setattr(launcher, "wait_for_health", lambda **_kwargs: False)
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+    monkeypatch.setattr(launcher, "_terminate_started_process", lambda _p: terminated.append(True))
+    with pytest.raises(launcher.LauncherError, match="did not become ready"):
+        launcher._start_gufo(profile)
+    return commands, terminated, container_lookups["count"]
+
+
+def test_gufo_start_rollback_removes_only_created_container_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created_id = "b" * 64
+    commands, terminated, container_lookups = _run_gufo_start_failure(
+        monkeypatch, tmp_path, cidfile_value=created_id
+    )
+    # Exact destructive target: the captured immutable ID, never the name
+    # a same-name replacement would occupy (rollback does not re-resolve it).
+    assert commands == [["podman", "rm", "--force", created_id]]
+    flat = [arg for command in commands for arg in command]
+    assert "neuralengine-qwen4-gufo" not in flat
+    assert container_lookups == 1
+    assert terminated == [True]
+
+
+@pytest.mark.parametrize("cidfile_value", [None, "", "not-an-id", "B" * 64, "b" * 63])
+def test_gufo_start_rollback_fails_closed_without_creation_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cidfile_value: str | None,
+) -> None:
+    commands, terminated, _lookups = _run_gufo_start_failure(
+        monkeypatch, tmp_path, cidfile_value=cidfile_value
+    )
+    assert commands == []
+    assert terminated == [True]
+    assert "not removing by name" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("rm_stderr", ["boom", "no such container"])
+def test_gufo_start_rollback_cleanup_failure_preserves_original_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rm_stderr: str,
+) -> None:
+    created_id = "b" * 64
+    commands, terminated, _lookups = _run_gufo_start_failure(
+        monkeypatch,
+        tmp_path,
+        cidfile_value=created_id,
+        rm_returncode=1,
+        rm_stderr=rm_stderr,
+    )
+    assert commands == [["podman", "rm", "--force", created_id]]
+    assert terminated == [True]
+    err = capsys.readouterr().err
+    assert "rollback cleanup failed" in err
+    assert created_id in err
+
+
+@pytest.mark.parametrize("bad_id", [None, "short", "B" * 64, "b" * 63])
+def test_remove_gufo_container_refuses_unvalidated_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_id: str | None,
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(launcher.subprocess, "run", lambda command, **_k: commands.append(command))
+    launcher._remove_gufo_container(launcher.qwen36_profile(), bad_id)
+    assert commands == []
+    assert "not removing by name" in capsys.readouterr().err
+
+
+def test_qwen4_cold_start_uses_exact_runtime_and_duplicate_borrows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shlex
+    from types import SimpleNamespace
+
+    profile = launcher.qwen36_profile("qwen4-gold-lean")
+    config = (
+        (Path(__file__).parent / "fixtures" / "qwen4" / "FINAL-CONFIG.sh")
+        .read_text()
+        .splitlines()[1]
+        .removeprefix("exec ")
+    )
+    assert profile.command() == tuple(shlex.split(config))
+    state = launcher.PortState(False)
+    listener = launcher.PortState(True, (321,), (f"{profile.host}:{profile.port}",))
+    starts: list[tuple[str, ...]] = []
+
+    def start(command: tuple[str, ...], **_options: object) -> SimpleNamespace:
+        nonlocal state
+        starts.append(command)
+        state = listener
+        return SimpleNamespace(pid=321, poll=lambda: None)
+
+    monkeypatch.setattr(launcher, "_qwen4_policy_transition", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_require_nohang", lambda: None)
+    monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: {})
+    monkeypatch.setattr(launcher, "verify_model_inventory", lambda _: None)
+    monkeypatch.setattr(launcher, "verify_qwen36_runtime", lambda _: None)
+    monkeypatch.setattr(launcher, "_controlled_runtime_dir", lambda _profile: tmp_path)
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _: state)
+    monkeypatch.setattr(launcher, "process_start_ticks", lambda pid: 654 if pid == 321 else None)
+    monkeypatch.setattr(launcher, "is_qwen36_process", lambda pid, _: pid == 321)
+    monkeypatch.setattr(launcher, "_qwen36_health_ok", lambda _: True)
+    monkeypatch.setattr(launcher, "wait_for_health", lambda **kwargs: kwargs["health_check"]())
+    monkeypatch.setattr(launcher, "_state_log_path", lambda: tmp_path / "qwen4.log")
+    monkeypatch.setattr(launcher.subprocess, "Popen", start)
+    assert launcher._start_qwen36(profile) == (321, 654, "STARTED")
+    assert launcher._start_qwen36(profile) == (321, 654, "BORROWED")
+    assert starts == [profile.command()]
+
+
+def test_qwen4_stop_owned_stops_only_receipted_process_and_is_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import json
 
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    profile = launcher.qwen36_profile("qwen4-primary")
-    listener = launcher.PortState(True, (321,), (f"{profile.host}:{profile.port}",))
+    profile = launcher.qwen36_profile("qwen4-gold-lean")
+    state = launcher.PortState(True, (321,), (f"{profile.host}:{profile.port}",))
     signals: list[tuple[int, int]] = []
-
-    def stop(pid: int, _profile: object, *, expected_start_ticks: int, **_options: object) -> None:
-        signals.append((pid, expected_start_ticks))
-
-    monkeypatch.setattr(launcher, "_qwen36_state", lambda _: listener)
-    monkeypatch.setattr(launcher, "process_start_ticks", lambda pid: 654 if pid == 321 else None)
-    monkeypatch.setattr(launcher, "is_qwen36_process", lambda pid, _: pid == 321)
-    monkeypatch.setattr(launcher, "_qwen36_health_ok", lambda _: False)
-    monkeypatch.setattr(launcher, "wait_for_port_closed", lambda _: True)
-    monkeypatch.setattr(launcher, "_signal_verified_process", stop)
-
-    assert (
-        launcher.main(
-            [
-                "stop-owned-json",
-                "--expected-profile",
-                "QWEN4",
-                "--expected-pid",
-                "321",
-                "--expected-start-ticks",
-                "654",
-            ]
-        )
-        == 0
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _: state)
+    monkeypatch.setattr(launcher, "port_state", lambda _port: state)
+    monkeypatch.setattr(
+        launcher,
+        "process_start_ticks",
+        lambda pid: 654 if pid == 321 and state.listening else None,
     )
-    assert json.loads(capsys.readouterr().out)["result"] == "STOPPED"
+    monkeypatch.setattr(launcher, "is_qwen36_process", lambda pid, _: pid == 321)
+
+    def stop(pid: int, _profile: object, *, expected_start_ticks: int, **_kwargs: object) -> None:
+        nonlocal state
+        signals.append((pid, expected_start_ticks))
+        state = launcher.PortState(False)
+
+    monkeypatch.setattr(launcher, "_signal_verified_process", stop)
+    monkeypatch.setattr(launcher, "wait_for_port_closed", lambda _port: not state.listening)
+    args = [
+        "stop-owned-json",
+        "--expected-profile",
+        profile.identity,
+        "--expected-pid",
+        "321",
+        "--expected-start-ticks",
+        "654",
+    ]
+    assert launcher.main(args) == 0
+    stopped = json.loads(capsys.readouterr().out)
+    assert stopped["api_version"] == 1
+    assert stopped["operation"] == "stop_owned"
+    assert stopped["result"] == "STOPPED"
+    monkeypatch.setattr(
+        launcher.os, "kill", lambda *_args: (_ for _ in ()).throw(ProcessLookupError())
+    )
+    assert launcher.main(args) == 0
+    stopped_again = json.loads(capsys.readouterr().out)
+    assert stopped_again["api_version"] == 1
+    assert stopped_again["operation"] == "stop_owned"
+    assert stopped_again["result"] == "STOPPED"
     assert signals == [(321, 654)]
 
 
+def test_qwen4_verify_json_rechecks_policy_and_nohang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import hashlib
+    import json
+
+    profile = launcher.qwen36_profile("qwen4-gold-lean")
+    transition_path = tmp_path / "POLICY-TRANSITION.json"
+    transition_path.write_text("{}")
+    calls: list[str] = []
+    listener = launcher.PortState(True, (321,), (f"{profile.host}:{profile.port}",))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(launcher, "QWEN4_POLICY_TRANSITION", transition_path)
+    monkeypatch.setattr(launcher, "_qwen4_policy_transition", lambda: calls.append("policy"))
+    monkeypatch.setattr(launcher, "_qwen4_require_nohang", lambda: calls.append("nohang"))
+    monkeypatch.setattr(launcher, "_qwen4_safety_check", lambda: calls.append("safety"))
+    monkeypatch.setattr(launcher, "_qwen36_state", lambda _: listener)
+    monkeypatch.setattr(launcher, "_qwen36_owner", lambda *_args: (321, 654))
+    args = [
+        "verify-json",
+        "--expected-profile",
+        profile.identity,
+        "--expected-pid",
+        "321",
+        "--expected-start-ticks",
+        "654",
+    ]
+    assert launcher.main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["api_version"] == 1
+    assert receipt["operation"] == "verify"
+    assert receipt["result"] == "VERIFIED"
+    assert receipt["safety_policy"] == "QWEN4-OPERATIONAL-01"
+    assert (
+        receipt["policy_transition_sha256"]
+        == hashlib.sha256(transition_path.read_bytes()).hexdigest()
+    )
+    assert calls == ["policy", "nohang", "safety"]
+
+
 def test_status_reports_active_qwen4_and_qwen36_fallback(capsys: Any) -> None:
-    q4 = launcher.qwen36_profile("qwen4-primary")
+    q4 = launcher.qwen36_profile("qwen4-gold-lean")
     q36 = launcher.qwen36_profile("current-qwen36")
     qwen_ports = lambda port: (  # noqa: E731
         launcher.PortState(True, (777,), ("127.0.0.1:18086",))
@@ -2326,12 +3061,12 @@ def test_status_reports_active_qwen4_and_qwen36_fallback(capsys: Any) -> None:
     launcher.status_profiles(
         port_reader=qwen_ports,
         qwen_profiles=(q4, q36),
-        qwen_identity_checker=lambda pid, prof: pid == 777 and prof.name == "qwen4-primary",
-        qwen_health_check=lambda prof: prof.name == "qwen4-primary",
+        qwen_identity_checker=lambda pid, prof: pid == 777 and prof.name == "qwen4-gold-lean",
+        qwen_health_check=lambda prof: prof.name == "qwen4-gold-lean",
     )
     out_q4 = capsys.readouterr().out
     assert "profile: QWEN4" in out_q4
-    assert "deployment profile: qwen4-primary" in out_q4
+    assert "deployment profile: qwen4-gold-lean" in out_q4
     assert "active port: 18086" in out_q4
     assert "health: OK" in out_q4
     assert "pid: 777" in out_q4
@@ -2360,15 +3095,53 @@ def test_status_reports_active_qwen4_and_qwen36_fallback(capsys: Any) -> None:
     ],
 )
 def test_status_refuses_foreign_or_ambiguous_qwen_listener(capsys: Any, state: Any) -> None:
-    q4 = launcher.qwen36_profile("qwen4-primary")
+    q4 = launcher.qwen36_profile("qwen4-gold-lean")
     q36 = launcher.qwen36_profile("current-qwen36")
     launcher.status_profiles(
         port_reader=lambda port: state if port == 18086 else launcher.PortState(False),
         qwen_profiles=(q4, q36),
-        qwen_identity_checker=lambda pid, prof: pid == 777 and prof.name == "qwen4-primary",
+        qwen_identity_checker=lambda pid, prof: pid == 777 and prof.name == "qwen4-gold-lean",
         qwen_health_check=lambda _: True,
     )
     output = capsys.readouterr().out
     assert "profile: unknown" in output
     assert "deployment profile:" not in output
     assert "health: not OK or unavailable" in output
+
+
+def test_gufo_process_accepts_image_entrypoint_argv0(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = launcher.qwen36_profile()
+    assert profile.gufo is not None
+    base = [
+        "/bin/gufo",
+        "serve",
+        "--host",
+        profile.host,
+        "--port",
+        str(profile.port),
+        "--served-model-name",
+        "qwen4",
+        "--context",
+        str(profile.runtime_ctx),
+        "--speculative",
+        "mtp",
+    ]
+    monkeypatch.setattr(launcher, "_process_command_line", lambda _pid: tuple(base))
+    assert launcher._gufo_process_ok(777, profile) is True
+
+    monkeypatch.setattr(launcher, "_process_command_line", lambda _pid: ("gufo", *base[1:]))
+    assert launcher._gufo_process_ok(777, profile) is True
+
+    for mutated in (
+        ["/usr/bin/other", *base[1:]],
+        ["/bin/gufo", "run", *base[2:]],
+        ["/bin/gufo", "serve", *base[2:6], "qwen4-other", *base[7:]],
+        ["/bin/gufo", "serve", *base[2:8], "65536", *base[10:]],
+    ):
+        monkeypatch.setattr(
+            launcher, "_process_command_line", lambda _pid, value=mutated: tuple(value)
+        )
+        assert launcher._gufo_process_ok(777, profile) is False
+
+    monkeypatch.setattr(launcher, "_process_command_line", lambda _pid: None)
+    assert launcher._gufo_process_ok(777, profile) is False

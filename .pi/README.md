@@ -4,8 +4,8 @@
 
 `extensions/neuralengine-guard.ts` is the sole project extension entrypoint. Pi auto-loads direct TypeScript and JavaScript files in `.pi/extensions`. The host-neutral Governor core lives in `../control-plane/governor.ts`; the extension translates Pi hooks into its events. See `../docs/control-plane-governor.md` for the policy and expansion contract.
 
-The supported GENERAL route uses Pi 1.6.1 and the manifest-backed Qwen 3.6
-Q6_K projection. Launch it with `scripts/pi-local general -- PI_ARGS...`
+The supported GENERAL route uses Pi 1.6.1 and the manifest-backed Qwen4
+35B A3B UD-Q4_K_XL projection. Launch it with `scripts/pi-local general -- PI_ARGS...`
 from this checkout. The launcher selects the provider and model from
 `llm-manifest.json` and explicitly loads the repository projection and Guard.
 With `NEURAL_TASK_MEMORY_POLICY` set, it also loads the memory extension and
@@ -14,9 +14,10 @@ disables implicit skills, prompts and context files. See the
 
 The projection uses `scripts/llm` for the lock, runtime identity checks and
 STARTED/BORROWED receipts. Only the exact STARTED PID and start ticks are
-eligible for shutdown cleanup. `scripts/llm project-profile current-qwen36`
+eligible for shutdown cleanup. `scripts/llm project-profile qwen4-primary`
 prints the route without accessing an endpoint. The retired GENERAL start and
-switch commands refuse before touching a runtime.
+switch commands refuse before touching a runtime. The Qwen4 projection uses
+the active `qwen4-primary` lifecycle route.
 
 The existing CODE and PATCH adapter paths remain available through
 `scripts/pi-local code --policy PATH -- PI_ARGS...` and
