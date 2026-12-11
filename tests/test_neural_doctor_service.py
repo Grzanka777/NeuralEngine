@@ -1,6 +1,7 @@
 import hashlib
 from collections.abc import Mapping
 from dataclasses import replace
+from importlib.metadata import version as distribution_version
 from pathlib import Path
 
 import pytest
@@ -103,7 +104,7 @@ def test_package_1_1_is_ready_with_brain_format_1_0(tmp_path: Path) -> None:
         BRAIN_FORMAT_VERSION,
     ).inspect()
 
-    assert __version__ == "1.1.0"
+    assert __version__ == distribution_version("neural-engine")
     assert BRAIN_FORMAT_VERSION == "1.0.0"
     assert report.brain_checks[-2].detail == "1.0.0"
     assert report.ready
