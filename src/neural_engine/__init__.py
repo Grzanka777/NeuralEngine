@@ -1,4 +1,6 @@
-__version__ = "1.1.0"
+from importlib.metadata import version
+
+__version__ = version("neural-engine")
 
 APP_NAME = "Neural Engine"
 MISSION = "Quality Evolution"
