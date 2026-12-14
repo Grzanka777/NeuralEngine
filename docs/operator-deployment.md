@@ -22,7 +22,7 @@ the existing task-memory services.
 
 | Component | Qualified value | Notes |
 | --- | --- | --- |
-| Package | `neural-engine` `1.1.0` | Version lives in `pyproject.toml`. |
+| Package | `neural-engine` `1.1.1` | Version lives in `pyproject.toml`. |
 | Python | `3.14` via `uv` and the project `.venv` | `UV_NO_SYNC=1` keeps a validated environment reproducible. |
 | Sandbox | `bubblewrap 0.13.1` | Required by the native Codex/Antigravity launcher. |
 | Pi | `1.7.0` at `~/.local/bin/pi` | `scripts/pi-local` resolves this path explicitly and fails loudly when absent. |

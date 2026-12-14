@@ -78,7 +78,7 @@ assumptions, and release evidence gate are defined in
 - No new feature or implementation milestone is required by the accepted 1.0
   readiness assessment.
 - The package version and release state recorded here are historical `1.0.0`;
-  the current package version is `1.1.0`.
+  the current package version is `1.1.1`.
 - Publication of the current Handbook-generated `NEURAL_HOME` skill is
   complete at commit `73b90efb8785b8c5202a28fd9de09b7939ee3670`.
 - One bounded real retrospective operational-validation chain is complete:
@@ -102,7 +102,8 @@ assumptions, and release evidence gate are defined in
 
 ## Current Priority
 
-No release-finalization task remains. The `v1.1.0` release, merged Knowledge
-search, post-release agent-governance hardening, and real Brain adoption are
-current repository/runtime history. Any further product or persistence work
-requires separate authorization and must preserve the documented 1.0 boundary.
+No release-finalization task remains. The `v1.1.0` and `v1.1.1` releases,
+merged Knowledge search, post-release agent-governance hardening, and real
+Brain adoption are current repository/runtime history. Any further product or
+persistence work requires separate authorization and must preserve the
+documented 1.0 boundary.
