@@ -32,9 +32,9 @@ unexercised operational path.
 
 ## Current State
 
-Package version `1.1.0` and annotated tag `v1.1.0` exist. After that release,
-the repository merged read-only `neural knowledge search QUERY` and
-agent-governance hardening. Knowledge search performs case-insensitive
+Package version `1.1.1` and annotated tags `v1.1.0` and `v1.1.1` exist. After
+the `v1.1.0` release, the repository merged read-only `neural knowledge search
+QUERY` and agent-governance hardening. Knowledge search performs case-insensitive
 substring matching against Knowledge statements and rationales, preserves
 repository load order, and does not rank results or provide semantic or
 cross-record retrieval.
