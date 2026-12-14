@@ -67,6 +67,11 @@ script and is validated with `bash -n`.
 
 The OpenCode and local-model paths must satisfy the contracts below:
 
+> **Host snapshot note:** The current Z13 host's observed state (2026-12-14)
+> differs from this contract in several places. See section 12 (Host snapshot,
+> observation only). The contract text below remains authoritative; the
+> snapshot does not replace or relax it.
+
 | Capability | Required contract |
 | --- | --- |
 | `neural` | An executable installed from the selected candidate source. |
@@ -300,3 +305,63 @@ OpenCode preflight reports the installed version for diagnostics but gates on
 the executable, config, model IDs, plugin, wrapper, and safety boundary rather
 than an exact version. Do not use the health sequence to start a model or to
 write the Brain.
+
+## 12. Host snapshot: Z13 (observation, not contract)
+
+This section records the observed state of the current Z13 host as of
+2026-12-14, taken from the accepted QWEN4-PHASE1-COMPLETION-01 REVIEW. It is
+a dated observation for reconstruction awareness. It is NOT a new official
+project contract and does not replace sections 4-11; the supported contract
+text in those sections remains authoritative. Whether the Z13/Gufo
+configuration should be promoted to the supported project contract is a
+pending owner decision and is not enacted here.
+
+Observed discrepancies between the supported contract and the current host:
+
+1. Gufo and ports (contract S4.6, health check S11.6). Section 4 documents
+   llama.cpp endpoints CODE 127.0.0.1:18080, GENERAL 127.0.0.1:18081, VISION
+   127.0.0.1:18082. On the current host, production Gufo listens on
+   127.0.0.1:18086, which the launcher classifies as a conflict port
+   (`scripts/llm` CONFLICT_PORTS), and 18080-18082 are not listening. The
+   OpenCode config `baseURL` points to `http://127.0.0.1:18086/v1`. The
+   contract endpoints are unchanged; this is observed host state only.
+
+2. `opencode-watch` (contract S4.3). The install rules require an executable
+   copy of `scripts/opencode-watch` on `PATH`. The current host has a
+   215-byte deprecated compatibility stub installed at
+   `~/.local/bin/opencode-watch` (SHA-256 `cb7f0de2...`), different from the
+   repo script `scripts/opencode-watch` (8688 B, SHA-256 `0e12c202...`). The
+   contract requirement is unchanged; replacing the stub is a pending owner
+   decision.
+
+3. OpenCode Doctor (health check S11.5). `neural opencode doctor` reports
+   `Compatibility: BLOCKED` on the current host: provider/model IDs
+   `llama-general/qwen3.6-general-local` and `llama-code/qwen3-coder-local`
+   are missing, and the plugin `llm-autostart.js` is missing. This is
+   recorded as current host state and a known limitation. The contract
+   expectation in section 7 is left unchanged.
+
+4. `llm state` (health check S11.6). `llm state` returns `UNKNOWN` on the
+   current host, not the documented expected final state `STOPPED`, because
+   Gufo occupies conflict port 18086 (`active_profile_state` returns
+   `UNKNOWN` when a conflict port listens). `STOPPED` is not met while that
+   runtime listens. Stopping a possibly borrowed runtime is never the fix
+   here; the row is recorded `UNKNOWN`.
+
+5. Other REVIEW-01 rows, at the same strength as the evidence. `neural`
+   (S4.1) PASS, installed from a candidate deployment. `llm` (S4.2) PARTIAL:
+   executable on `PATH` with SHA-256 identical to the repo, but installed as
+   a symlink to the live checkout rather than a physical copy, and the
+   `STOPPED` precondition is not met (see item 4). `opencode` (S4.4) PASS.
+   `llama-server` (S4.5) PASS for existence/executability at the documented
+   default path; runtime compatibility UNKNOWN (not exercised). Neural home
+   (S4.7) PASS. `py_compile` (S11.1) PASS with a deviation (compile target
+   directed outside the repo). No `UNKNOWN` row is upgraded to `PASS`.
+
+Pending owner decisions (not decided by the executor):
+
+- Whether to promote the Z13/Gufo configuration to the supported project
+  contract, or keep it as a dated host snapshot.
+- Whether to replace the installed `opencode-watch` stub with the repo copy.
+- Whether to accept the OpenCode Doctor `BLOCKED` state as a known limitation
+  in the document, or open a separate configuration task.
