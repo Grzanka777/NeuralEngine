@@ -7,6 +7,7 @@ from neural_engine.domain import PlaybookRun
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledMutationTarget,
+    controlled_write,
 )
 from neural_engine.ports.playbook_repository import PlaybookRepository
 from neural_engine.ports.playbook_revision_repository import PlaybookRevisionRepository
@@ -99,28 +100,29 @@ class PlaybookRunService:
         tags: list[str] | None = None,
         revision_id: UUID | None = None,
     ) -> PlaybookRun:
-        self._validate_write(playbook_id, actions_taken, revision_id)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            self._validate_write(playbook_id, actions_taken, revision_id)
 
-        run = PlaybookRun(
-            playbook_id=playbook_id,
-            revision_id=revision_id,
-            situation=situation,
-            actions_taken=actions_taken,
-            outcome=outcome,
-            success=success,
-            evidence=evidence or [],
-            notes=notes,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(run)
+            run = PlaybookRun(
+                playbook_id=playbook_id,
+                revision_id=revision_id,
+                situation=situation,
+                actions_taken=actions_taken,
+                outcome=outcome,
+                success=success,
+                evidence=evidence or [],
+                notes=notes,
+                tags=tags or [],
             )
-        else:
-            self._run_repository.save(run)
 
-        return run
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(run), owner=lease
+                )
+            else:
+                self._run_repository.save(run)
+
+            return run
 
     def list_runs(self) -> list[PlaybookRun]:
         runs = self._run_repository.load_all()

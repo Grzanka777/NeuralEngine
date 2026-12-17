@@ -9,6 +9,7 @@ from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
     ControlledReplaceWriter,
+    controlled_write,
 )
 from neural_engine.ports.evolution_proposal_repository import (
     EvolutionProposalRepository,
@@ -127,29 +128,30 @@ class EvolutionProposalService:
         notes: str | None = None,
         tags: list[str] | None = None,
     ) -> EvolutionProposal:
-        self._validate(playbook_id, evaluation_ids, proposed_changes)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            self._validate(playbook_id, evaluation_ids, proposed_changes)
 
-        proposal = EvolutionProposal(
-            playbook_id=playbook_id,
-            evaluation_ids=evaluation_ids,
-            summary=summary,
-            rationale=rationale,
-            proposed_changes=proposed_changes,
-            expected_benefits=expected_benefits,
-            risks=risks or [],
-            status=status,
-            notes=notes,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(proposal)
+            proposal = EvolutionProposal(
+                playbook_id=playbook_id,
+                evaluation_ids=evaluation_ids,
+                summary=summary,
+                rationale=rationale,
+                proposed_changes=proposed_changes,
+                expected_benefits=expected_benefits,
+                risks=risks or [],
+                status=status,
+                notes=notes,
+                tags=tags or [],
             )
-        else:
-            self._proposal_repository.save(proposal)
 
-        return proposal
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(proposal), owner=lease
+                )
+            else:
+                self._proposal_repository.save(proposal)
+
+            return proposal
 
     def list_proposals(self) -> list[EvolutionProposal]:
         return self._proposal_repository.load_all()
@@ -159,35 +161,37 @@ class EvolutionProposalService:
         proposal_id: UUID,
         status: EvolutionProposalStatus,
     ) -> EvolutionProposal:
-        try:
-            proposal = self._proposal_repository.get_by_id(proposal_id)
-        except Exception as error:
-            if self._controlled_replace_writer is None:
-                raise
-            raise BrainTrustMutationPreparationError(
-                "current EvolutionProposal bytes cannot be validated"
-            ) from error
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            try:
+                proposal = self._proposal_repository.get_by_id(proposal_id)
+            except Exception as error:
+                if self._controlled_replace_writer is None:
+                    raise
+                raise BrainTrustMutationPreparationError(
+                    "current EvolutionProposal bytes cannot be validated"
+                ) from error
 
-        if proposal is None:
-            raise EvolutionProposalNotFoundError(proposal_id)
-        if self._controlled_replace_writer is not None and proposal.id != proposal_id:
-            raise BrainTrustMutationPreparationError(
-                "EvolutionProposal filename and payload IDs differ"
+            if proposal is None:
+                raise EvolutionProposalNotFoundError(proposal_id)
+            if self._controlled_replace_writer is not None and proposal.id != proposal_id:
+                raise BrainTrustMutationPreparationError(
+                    "EvolutionProposal filename and payload IDs differ"
+                )
+
+            updated = proposal.model_copy(update={"status": status})
+            if self._controlled_replace_writer is None or self._mutation_coordinator is None:
+                self._proposal_repository.save(updated)
+                return updated
+
+            if proposal.status == status:
+                return updated
+
+            self._mutation_coordinator.execute(
+                self._controlled_replace_writer.controlled_replace_target(proposal, updated),
+                owner=lease,
             )
 
-        updated = proposal.model_copy(update={"status": status})
-        if self._controlled_replace_writer is None or self._mutation_coordinator is None:
-            self._proposal_repository.save(updated)
             return updated
-
-        if proposal.status == status:
-            return updated
-
-        self._mutation_coordinator.execute(
-            self._controlled_replace_writer.controlled_replace_target(proposal, updated)
-        )
-
-        return updated
 
     def list_for_playbook(self, playbook_id: UUID) -> list[EvolutionProposal]:
         if self._playbook_repository.get_by_id(playbook_id) is None:

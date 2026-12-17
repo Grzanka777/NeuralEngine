@@ -7,7 +7,9 @@ from neural_engine.domain import Experience, Knowledge, KnowledgeConfidence
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledMutationTarget,
+    controlled_write,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 from neural_engine.ports.knowledge_repository import KnowledgeRepository
 
 
@@ -65,24 +67,25 @@ class KnowledgeService:
         experience_ids: list[UUID],
         tags: list[str] | None = None,
     ) -> Knowledge:
-        self._validate_experience_ids(experience_ids)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            self._validate_experience_ids(experience_ids)
 
-        knowledge = Knowledge(
-            statement=statement,
-            rationale=rationale,
-            confidence=confidence,
-            experience_ids=experience_ids,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(knowledge)
+            knowledge = Knowledge(
+                statement=statement,
+                rationale=rationale,
+                confidence=confidence,
+                experience_ids=experience_ids,
+                tags=tags or [],
             )
-        else:
-            self._knowledge_repository.save(knowledge)
 
-        return knowledge
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(knowledge), owner=lease
+                )
+            else:
+                self._knowledge_repository.save(knowledge)
+
+            return knowledge
 
     def add_from_experience(
         self,
@@ -92,24 +95,44 @@ class KnowledgeService:
         confidence: KnowledgeConfidence,
         tags: list[str] | None = None,
     ) -> Knowledge:
-        experience = self._require_experience(experience_id)
-
-        knowledge = Knowledge(
-            statement=statement,
-            rationale=rationale,
-            confidence=confidence,
-            experience_ids=[experience.id],
-            tags=tags or [],
+        return self.add_from_experience_with_admission(
+            experience_id,
+            statement,
+            rationale,
+            confidence,
+            tags,
+            owner=None,
         )
 
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(knowledge)
-            )
-        else:
-            self._knowledge_repository.save(knowledge)
+    def add_from_experience_with_admission(
+        self,
+        experience_id: UUID,
+        statement: str,
+        rationale: str,
+        confidence: KnowledgeConfidence,
+        tags: list[str] | None = None,
+        *,
+        owner: BrainWriteLease | None,
+    ) -> Knowledge:
+        with controlled_write(self._mutation_coordinator, owner) as lease:
+            experience = self._require_experience(experience_id)
 
-        return knowledge
+            knowledge = Knowledge(
+                statement=statement,
+                rationale=rationale,
+                confidence=confidence,
+                experience_ids=[experience.id],
+                tags=tags or [],
+            )
+
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(knowledge), owner=lease
+                )
+            else:
+                self._knowledge_repository.save(knowledge)
+
+            return knowledge
 
     def list_knowledge(self) -> list[Knowledge]:
         knowledge_items = self._knowledge_repository.load_all()

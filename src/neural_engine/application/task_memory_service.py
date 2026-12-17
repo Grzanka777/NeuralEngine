@@ -19,6 +19,7 @@ from neural_engine.application.experience_service import ExperienceService
 from neural_engine.application.knowledge_service import KnowledgeService
 from neural_engine.application.neural_doctor_service import DoctorState, NeuralDoctorReport
 from neural_engine.domain import EvidenceReference, ExperienceResult, KnowledgeConfidence
+from neural_engine.ports.brain_write_scope import BrainWriteLease, WriteScope, uncoordinated_write
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)]
 Key = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")]
@@ -117,7 +118,10 @@ class TaskMemoryService:
         decisions: DecisionService,
         experiences: ExperienceService,
         knowledge: KnowledgeService,
+        *,
+        write_scope: WriteScope = uncoordinated_write,
     ) -> None:
+        self._write_scope = write_scope
         self._context = context
         self._doctor = doctor
         self._decisions = decisions
@@ -231,36 +235,60 @@ class TaskMemoryService:
         *,
         authority_confirmed: bool,
     ) -> tuple[str, UUID | None]:
+        return self.apply_with_admission(
+            project,
+            learning,
+            evidence,
+            brain_id,
+            verified_artifact,
+            authority_confirmed=authority_confirmed,
+            owner=None,
+        )
+
+    def apply_with_admission(
+        self,
+        project: str,
+        learning: Learning,
+        evidence: EvidenceReference,
+        brain_id: UUID,
+        verified_artifact: EvidenceReference,
+        *,
+        authority_confirmed: bool,
+        owner: BrainWriteLease | None,
+    ) -> tuple[str, UUID | None]:
         if not authority_confirmed:
             raise TaskMemoryError("EXPLICIT_AUTHORIZATION_REQUIRED")
-        if self.trusted_snapshot()[0] != brain_id:
-            raise TaskMemoryIntegrityError("BRAIN_IDENTITY_CHANGED")
-        status = self.classify(project, learning)
-        if status != "AWAITING_AUTHORIZATION":
-            return status, None
-        if isinstance(learning, DecisionLearning):
-            identity = f"{project}\0{_normalized(learning.title)}"
-            decision = self._decisions.add(
-                project_key=project,
-                title=learning.title,
-                objective=learning.objective,
-                context_summary="Independently verified task result.",
-                alternatives=list(learning.alternatives),
-                proposed_option=learning.proposed_option,
+        with self._write_scope(owner) as lease:
+            if self.trusted_snapshot()[0] != brain_id:
+                raise TaskMemoryIntegrityError("BRAIN_IDENTITY_CHANGED")
+            status = self.classify(project, learning)
+            if status != "AWAITING_AUTHORIZATION":
+                return status, None
+            if isinstance(learning, DecisionLearning):
+                identity = f"{project}\0{_normalized(learning.title)}"
+                decision = self._decisions.add_with_admission(
+                    project_key=project,
+                    title=learning.title,
+                    objective=learning.objective,
+                    context_summary="Independently verified task result.",
+                    alternatives=list(learning.alternatives),
+                    proposed_option=learning.proposed_option,
+                    rationale=learning.rationale,
+                    proposed_by="task-memory verifier",
+                    idempotency_key="task-memory:" + sha256(identity.encode()).hexdigest(),
+                    evidence_references=[evidence, verified_artifact],
+                    owner=lease,
+                )
+                return "PROPOSED_DECISION_RECORDED", decision.id
+            knowledge = self._knowledge.add_from_experience_with_admission(
+                experience_id=learning.experience_id,
+                statement=learning.statement,
                 rationale=learning.rationale,
-                proposed_by="task-memory verifier",
-                idempotency_key="task-memory:" + sha256(identity.encode()).hexdigest(),
-                evidence_references=[evidence, verified_artifact],
+                confidence=KnowledgeConfidence.MEDIUM,
+                tags=[project, "memory-subject:" + learning.subject.casefold()],
+                owner=lease,
             )
-            return "PROPOSED_DECISION_RECORDED", decision.id
-        knowledge = self._knowledge.add_from_experience(
-            experience_id=learning.experience_id,
-            statement=learning.statement,
-            rationale=learning.rationale,
-            confidence=KnowledgeConfidence.MEDIUM,
-            tags=[project, "memory-subject:" + learning.subject.casefold()],
-        )
-        return "KNOWLEDGE_RECORDED", knowledge.id
+            return "KNOWLEDGE_RECORDED", knowledge.id
 
 
 def _normalized(text: str) -> str:

@@ -5,6 +5,7 @@ from neural_engine.domain import PlaybookEffectiveness, PlaybookEvaluation
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
 from neural_engine.ports.playbook_evaluation_repository import (
     PlaybookEvaluationRepository,
@@ -55,26 +56,27 @@ class PlaybookEvaluationService:
         notes: str | None = None,
         tags: list[str] | None = None,
     ) -> PlaybookEvaluation:
-        self._validate(run_id, findings)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            self._validate(run_id, findings)
 
-        evaluation = PlaybookEvaluation(
-            run_id=run_id,
-            effectiveness=effectiveness,
-            findings=findings,
-            improvements=improvements or [],
-            evidence=evidence or [],
-            notes=notes,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(evaluation)
+            evaluation = PlaybookEvaluation(
+                run_id=run_id,
+                effectiveness=effectiveness,
+                findings=findings,
+                improvements=improvements or [],
+                evidence=evidence or [],
+                notes=notes,
+                tags=tags or [],
             )
-        else:
-            self._evaluation_repository.save(evaluation)
 
-        return evaluation
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(evaluation), owner=lease
+                )
+            else:
+                self._evaluation_repository.save(evaluation)
+
+            return evaluation
 
     def list_evaluations(self) -> list[PlaybookEvaluation]:
         return self._evaluation_repository.load_all()

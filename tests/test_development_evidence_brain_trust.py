@@ -197,11 +197,11 @@ def _counts(paths: NeuralPaths) -> tuple[int, ...]:
 @pytest.mark.parametrize(
     ("step", "component_attr", "method", "prefix_count"),
     [
-        ("Decision", "_decision_service", "add", 1),
-        ("Acceptance", "_acceptance_service", "accept", 2),
-        ("Action", "_action_service", "add", 3),
-        ("Outcome", "_outcome_service", "add", 4),
-        ("Review", "_review_service", "add", 5),
+        ("Decision", "_decision_service", "add_with_admission", 1),
+        ("Acceptance", "_acceptance_service", "accept_with_admission", 2),
+        ("Action", "_action_service", "add_with_admission", 3),
+        ("Outcome", "_outcome_service", "add_with_admission", 4),
+        ("Review", "_review_service", "add_with_admission", 5),
     ],
 )
 def test_trusted_m23_retry_resumes_each_partial_prefix(
@@ -246,8 +246,8 @@ def test_trusted_m23_retry_resumes_each_partial_prefix(
 @pytest.mark.parametrize(
     ("step", "component_attr", "method", "prefix_count"),
     [
-        ("Review", "_review_service", "add", 5),
-        ("Experience", "_experience_service", "add_from_decision_review", 6),
+        ("Review", "_review_service", "add_with_admission", 5),
+        ("Experience", "_experience_service", "add_from_decision_review_with_admission", 6),
     ],
 )
 def test_trusted_m23_optional_experience_is_an_independent_final_generation(

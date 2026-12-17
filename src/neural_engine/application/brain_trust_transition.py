@@ -9,6 +9,10 @@ class BrainTrustMutationError(Exception):
     """Base error for a controlled Brain mutation."""
 
 
+class BrainTrustAdmissionError(BrainTrustMutationError):
+    """Raised when admission for the selected Brain cannot be established."""
+
+
 class BrainTrustMutationNotPermittedError(BrainTrustMutationError):
     """Raised when the current Brain is not eligible for ordinary mutation."""
 

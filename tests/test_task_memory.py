@@ -303,6 +303,7 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
     (agent_dir / "models.json").write_text(json.dumps({"providers": providers}))
     environment = {
         "PATH": os.environ["PATH"],
+        "PYTHONPATH": os.environ["PYTHONPATH"],
         "HOME": str(user_home),
         "PI_CODING_AGENT_DIR": str(agent_dir),
         "DEEPSEEK_API_KEY": "synthetic",
@@ -1115,3 +1116,228 @@ def test_operator_trust_denies_antigravity_route_configuration(
     assert run.returncode == 1
     assert "NATIVE_ROUTE_OVERRIDE" in run.stderr
     assert not list(case.policy.parent.glob("*.started.json"))
+
+
+def _brain_bytes(paths: NeuralPaths) -> tuple[dict[Path, bytes], bytes | None]:
+    return (
+        {path: path.read_bytes() for path in paths.HOME.rglob("*") if path.is_file()},
+        paths.TRUST_BINDING.read_bytes() if paths.TRUST_BINDING.exists() else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("holder", "contender"),
+    [
+        ("create", "create"),
+        ("create", "alternate-home"),
+        ("replace", "replace"),
+        ("recover", "create"),
+        ("recover", "recover"),
+        ("init", "adopt"),
+        ("create", "adopt-recovery"),
+        ("create", "memory"),
+        ("memory", "create"),
+    ],
+)
+def test_brain_writer_refuses_concurrent_cli_without_side_effects(
+    case: Case, monkeypatch: pytest.MonkeyPatch, holder: str, contender: str
+) -> None:
+    import fcntl
+    from select import select
+
+    from typer.testing import CliRunner
+
+    from neural_engine.application.brain_trust_transition import BrainTrustMutationError
+    from neural_engine.cli import app
+    from neural_engine.domain import EvolutionProposal, Observation
+    from neural_engine.infrastructure import brain_write_admission as admission
+    from neural_engine.infrastructure.json_evolution_proposal_repository import (
+        JsonEvolutionProposalRepository,
+    )
+    from neural_engine.infrastructure.json_observation_repository import JsonObservationRepository
+
+    commands = {
+        "create": ["observe", "synthetic observation"],
+        "recover": ["brain", "recover"],
+        "init": ["init"],
+        "adopt-recovery": ["brain", "adopt", "--recover", "--confirmation", "RECOVER ADOPTION"],
+    }
+    contender_paths = case.paths
+    if contender == "alternate-home":
+        alternate = case.root / "alternate-neural"
+        shutil.copytree(case.paths.HOME, alternate)
+        contender_paths = resolve_neural_paths(environ={"NEURAL_HOME": str(alternate)})
+        commands[contender] = ["observe", "divergent synthetic observation"]
+
+    if holder == "replace":
+        proposal = EvolutionProposal(
+            playbook_id=uuid4(),
+            evaluation_ids=[uuid4()],
+            summary="Synthetic proposal",
+            rationale="Test the REPLACE path.",
+            proposed_changes=["Change"],
+            expected_benefits=["Verify status updates"],
+        )
+        JsonEvolutionProposalRepository(paths=case.paths).save(proposal)
+        commands["replace"] = ["proposal", "status", str(proposal.id), "--status", "accepted"]
+    elif holder == "recover":
+        scoped = Container(case.paths)
+
+        def stop_after_publication() -> None:
+            raise RuntimeError("synthetic interruption")
+
+        coordinator = LocalBrainTrustTransitionCoordinator(
+            case.paths,
+            scoped.brain_trust_inspector(),
+            post_write_verifier=stop_after_publication,
+        )
+        target = JsonObservationRepository(paths=case.paths).controlled_create_target(
+            Observation(content="Recoverable observation")
+        )
+        with pytest.raises(BrainTrustMutationError):
+            coordinator.execute(target)
+    elif holder == "init":
+        case.paths.BRAIN_METADATA.unlink()
+        case.paths.TRUST_BINDING.unlink()
+        backup = case.root / "backup.txt"
+        backup.write_text("synthetic backup evidence")
+        commands["adopt"] = ["brain", "adopt", "--confirm", "--backup-evidence", str(backup)]
+    if "memory" in (holder, contender):
+        learning: dict[str, object] = {
+            "kind": "decision",
+            "title": "Synthetic admission",
+            "objective": "Verify exclusive write admission",
+            "alternatives": ["keep", "replace"],
+            "proposed_option": "keep",
+            "rationale": "Deterministic collision.",
+        }
+        case.configure(verifiers=case.verifier(learning))
+        run = case.run()
+        assert run.returncode == 0, run.stderr
+        completion, session, confirmation = _result(case)
+        assert completion["status"] == "AWAITING_AUTHORIZATION"
+        commands["memory"] = [
+            "memory",
+            "apply",
+            session,
+            "--confirm-authority",
+            confirmation,
+            "--policy",
+            str(case.policy),
+        ]
+
+    code = """
+import sys
+from neural_engine.cli import app
+from neural_engine.infrastructure import brain_write_admission as admission
+
+acquire = admission._acquire_anchor
+
+def pause_after_lock(path, mode, timeout):
+    descriptor = acquire(path, mode, timeout)
+    print("LOCKED", flush=True)
+    assert sys.stdin.readline().strip() == "resume"
+    return descriptor
+
+admission._acquire_anchor = pause_after_lock
+app()
+"""
+    acquire = admission._acquire_anchor
+
+    def refuse_immediately(path: Path, mode: admission.AdmissionMode, timeout: float) -> int:
+        return acquire(path, mode, 0)
+
+    monkeypatch.setattr(admission, "_acquire_anchor", refuse_immediately)
+    monkeypatch.setenv("NEURAL_HOME", str(case.paths.HOME))
+    environment = os.environ.copy()
+    with subprocess.Popen(
+        [sys.executable, "-c", code, *commands[holder]],
+        cwd=ROOT,
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        assert process.stdout is not None
+        try:
+            assert select([process.stdout], [], [], 10)[0], "holder did not acquire the anchor"
+            assert process.stdout.readline().strip() == "LOCKED"
+            if holder == "memory":
+                # Task Memory owns the anchor before it can take the directory lock.
+                descriptor = os.open(case.paths.HOME, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(descriptor)
+            monkeypatch.setenv("NEURAL_HOME", str(contender_paths.HOME))
+            before = _brain_bytes(contender_paths)
+            result = CliRunner().invoke(app, commands[contender])
+            assert result.exit_code == 1, (result.output, result.exception)
+            expected = (
+                "BRAIN_WRITE_ADMISSION_BUSY"
+                if contender == "memory"
+                else "write admission was busy for 0s"
+            )
+            assert expected in result.output
+            assert _brain_bytes(contender_paths) == before
+            with monkeypatch.context() as reads:
+
+                def reject_acquire(
+                    path: Path, mode: admission.AdmissionMode, timeout: float
+                ) -> int:
+                    raise AssertionError("read-only command attempted admission")
+
+                reads.setattr(admission, "_acquire_anchor", reject_acquire)
+                assert CliRunner().invoke(app, ["status"]).exit_code == 0
+                plan = CliRunner().invoke(app, ["brain", "adopt", "--plan"])
+                assert plan.exit_code in (0, 1)
+                assert plan.exception is None or isinstance(plan.exception, SystemExit)
+            output, error = process.communicate("resume\n", timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        assert process.returncode == 0, (output, error)
+        assert "LOCKED" not in output, "nested write acquired a second lock"
+        if holder != "init":
+            metadata = BrainMetadata.model_validate_json(case.paths.BRAIN_METADATA.read_bytes())
+            assert metadata.pending_transition is None
+            assert metadata.generation == 2
+            binding = ExternalTrustBinding.model_validate_json(
+                case.paths.TRUST_BINDING.read_bytes()
+            )
+            assert binding.accepted_generation == metadata.generation
+        if contender == "alternate-home":
+            after_winner = _brain_bytes(contender_paths)
+            stale = CliRunner().invoke(app, commands[contender])
+            assert stale.exit_code == 1
+            assert "brain generation behind accepted generation" in " ".join(stale.output.split())
+            assert _brain_bytes(contender_paths) == after_winner
+
+
+def test_explicit_user_home_can_initialize_and_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_brain_anchor: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from neural_engine.cli import app
+    from neural_engine.infrastructure import brain_write_admission as admission
+    from neural_engine.infrastructure.local_brain_write_scope import local_brain_write
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("NEURAL_HOME", str(tmp_path))
+    paths = resolve_neural_paths()
+    result = CliRunner().invoke(app, ["init"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert isolated_brain_anchor.stat().st_mode & 0o777 == 0o600
+
+    with local_brain_write(paths) as owner:
+
+        def reject_reopen(path: Path, mode: admission.AdmissionMode, timeout: float) -> int:
+            raise AssertionError("nested join opened a second anchor descriptor")
+
+        monkeypatch.setattr(admission, "_acquire_anchor", reject_reopen)
+        with owner.nested("exclusive") as joined:
+            joined.verify_anchor()
+        with local_brain_write(paths, owner) as joined_owner:
+            assert joined_owner is owner

@@ -6,7 +6,9 @@ from neural_engine.domain import DecisionAction, EvidenceReference
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 from neural_engine.ports.decision_acceptance_repository import (
     DecisionAcceptanceRepository,
 )
@@ -105,57 +107,89 @@ class DecisionActionService:
         playbook_run_id: UUID | None = None,
         tags: list[str] | None = None,
     ) -> DecisionAction:
-        if self._decision_repository.get_by_id(decision_id) is None:
-            raise DecisionActionDecisionNotFoundError(decision_id)
-
-        acceptance = self._acceptance_repository.get_by_id(acceptance_id)
-        if acceptance is None:
-            raise DecisionActionAcceptanceNotFoundError(acceptance_id)
-        if acceptance.decision_id != decision_id:
-            raise DecisionActionAcceptanceMismatchError(
-                acceptance_id=acceptance_id,
-                expected_decision_id=decision_id,
-                actual_decision_id=acceptance.decision_id,
-            )
-
-        if (
-            playbook_run_id is not None
-            and self._playbook_run_repository.get_by_id(playbook_run_id) is None
-        ):
-            raise DecisionActionPlaybookRunNotFoundError(playbook_run_id)
-
-        candidate = DecisionAction(
-            decision_id=decision_id,
-            acceptance_id=acceptance_id,
-            action_type=action_type,
-            summary=summary,
-            performed_by=performed_by,
-            started_at=started_at,
-            completed_at=completed_at,
-            evidence_references=tuple(evidence_references or []),
-            playbook_run_id=playbook_run_id,
-            idempotency_key=idempotency_key,
-            tags=tuple(tags or []),
+        return self.add_with_admission(
+            decision_id,
+            acceptance_id,
+            action_type,
+            summary,
+            performed_by,
+            started_at,
+            idempotency_key,
+            completed_at,
+            evidence_references,
+            playbook_run_id,
+            tags,
+            owner=None,
         )
 
-        actions = self._action_repository.load_all()
-        existing = self._find_by_idempotency_key(actions, candidate)
-        if existing is not None:
-            if self._semantic_payload(existing) == self._semantic_payload(candidate):
-                return existing
+    def add_with_admission(
+        self,
+        decision_id: UUID,
+        acceptance_id: UUID,
+        action_type: str,
+        summary: str,
+        performed_by: str,
+        started_at: datetime,
+        idempotency_key: str,
+        completed_at: datetime | None = None,
+        evidence_references: list[EvidenceReference] | None = None,
+        playbook_run_id: UUID | None = None,
+        tags: list[str] | None = None,
+        *,
+        owner: BrainWriteLease | None,
+    ) -> DecisionAction:
+        with controlled_write(self._mutation_coordinator, owner) as lease:
+            if self._decision_repository.get_by_id(decision_id) is None:
+                raise DecisionActionDecisionNotFoundError(decision_id)
 
-            raise DecisionActionIdempotencyConflictError(
-                decision_id=candidate.decision_id,
-                idempotency_key=candidate.idempotency_key,
+            acceptance = self._acceptance_repository.get_by_id(acceptance_id)
+            if acceptance is None:
+                raise DecisionActionAcceptanceNotFoundError(acceptance_id)
+            if acceptance.decision_id != decision_id:
+                raise DecisionActionAcceptanceMismatchError(
+                    acceptance_id=acceptance_id,
+                    expected_decision_id=decision_id,
+                    actual_decision_id=acceptance.decision_id,
+                )
+
+            if (
+                playbook_run_id is not None
+                and self._playbook_run_repository.get_by_id(playbook_run_id) is None
+            ):
+                raise DecisionActionPlaybookRunNotFoundError(playbook_run_id)
+
+            candidate = DecisionAction(
+                decision_id=decision_id,
+                acceptance_id=acceptance_id,
+                action_type=action_type,
+                summary=summary,
+                performed_by=performed_by,
+                started_at=started_at,
+                completed_at=completed_at,
+                evidence_references=tuple(evidence_references or []),
+                playbook_run_id=playbook_run_id,
+                idempotency_key=idempotency_key,
+                tags=tuple(tags or []),
             )
 
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(candidate)
-            )
-        else:
-            self._action_repository.save(candidate)
-        return candidate
+            actions = self._action_repository.load_all()
+            existing = self._find_by_idempotency_key(actions, candidate)
+            if existing is not None:
+                if self._semantic_payload(existing) == self._semantic_payload(candidate):
+                    return existing
+
+                raise DecisionActionIdempotencyConflictError(
+                    decision_id=candidate.decision_id,
+                    idempotency_key=candidate.idempotency_key,
+                )
+
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(candidate), owner=lease
+                )
+            else:
+                self._action_repository.save(candidate)
+            return candidate
 
     def list_for_decision(self, decision_id: UUID) -> list[DecisionAction]:
         if self._decision_repository.get_by_id(decision_id) is None:

@@ -11,7 +11,9 @@ from neural_engine.domain import (
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 from neural_engine.ports.decision_acceptance_repository import (
     DecisionAcceptanceRepository,
 )
@@ -157,49 +159,85 @@ class DecisionReviewService:
         evidence_references: list[EvidenceReference] | None = None,
         tags: list[str] | None = None,
     ) -> DecisionReview:
-        candidate = DecisionReview(
-            decision_id=decision_id,
-            acceptance_id=acceptance_id,
-            outcome_ids=tuple(outcome_ids),
-            reviewed_by=reviewed_by,
-            reviewed_at=reviewed_at,
-            assessment=assessment,
-            summary=summary,
-            findings=tuple(findings),
-            candidate_lessons=tuple(candidate_lessons or []),
-            evidence_references=tuple(evidence_references or []),
-            confidence=confidence,
-            idempotency_key=idempotency_key,
-            tags=tuple(tags or []),
+        return self.add_with_admission(
+            decision_id,
+            acceptance_id,
+            outcome_ids,
+            reviewed_by,
+            reviewed_at,
+            assessment,
+            summary,
+            findings,
+            confidence,
+            idempotency_key,
+            candidate_lessons,
+            evidence_references,
+            tags,
+            owner=None,
         )
 
-        self._require_decision(candidate.decision_id)
-        self._validate_acceptance(candidate.acceptance_id, candidate.decision_id)
-        outcomes = [
-            self._load_and_validate_outcome(
-                outcome_id, candidate.decision_id, candidate.acceptance_id
+    def add_with_admission(
+        self,
+        decision_id: UUID,
+        acceptance_id: UUID,
+        outcome_ids: list[UUID],
+        reviewed_by: str,
+        reviewed_at: datetime,
+        assessment: DecisionReviewAssessment,
+        summary: str,
+        findings: list[str],
+        confidence: DecisionReviewConfidence,
+        idempotency_key: str,
+        candidate_lessons: list[str] | None = None,
+        evidence_references: list[EvidenceReference] | None = None,
+        tags: list[str] | None = None,
+        *,
+        owner: BrainWriteLease | None,
+    ) -> DecisionReview:
+        with controlled_write(self._mutation_coordinator, owner) as lease:
+            candidate = DecisionReview(
+                decision_id=decision_id,
+                acceptance_id=acceptance_id,
+                outcome_ids=tuple(outcome_ids),
+                reviewed_by=reviewed_by,
+                reviewed_at=reviewed_at,
+                assessment=assessment,
+                summary=summary,
+                findings=tuple(findings),
+                candidate_lessons=tuple(candidate_lessons or []),
+                evidence_references=tuple(evidence_references or []),
+                confidence=confidence,
+                idempotency_key=idempotency_key,
+                tags=tuple(tags or []),
             )
-            for outcome_id in candidate.outcome_ids
-        ]
-        self._validate_review_time(candidate.reviewed_at, outcomes)
 
-        reviews = self._review_repository.load_all()
-        existing = self._find_by_idempotency_key(reviews, candidate)
-        if existing is not None:
-            self._validate_review_relations(existing)
-            if self._semantic_payload(existing) == self._semantic_payload(candidate):
-                return existing
-            raise DecisionReviewIdempotencyConflictError(
-                candidate.decision_id, candidate.idempotency_key
-            )
+            self._require_decision(candidate.decision_id)
+            self._validate_acceptance(candidate.acceptance_id, candidate.decision_id)
+            outcomes = [
+                self._load_and_validate_outcome(
+                    outcome_id, candidate.decision_id, candidate.acceptance_id
+                )
+                for outcome_id in candidate.outcome_ids
+            ]
+            self._validate_review_time(candidate.reviewed_at, outcomes)
 
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(candidate)
-            )
-        else:
-            self._review_repository.save(candidate)
-        return candidate
+            reviews = self._review_repository.load_all()
+            existing = self._find_by_idempotency_key(reviews, candidate)
+            if existing is not None:
+                self._validate_review_relations(existing)
+                if self._semantic_payload(existing) == self._semantic_payload(candidate):
+                    return existing
+                raise DecisionReviewIdempotencyConflictError(
+                    candidate.decision_id, candidate.idempotency_key
+                )
+
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(candidate), owner=lease
+                )
+            else:
+                self._review_repository.save(candidate)
+            return candidate
 
     def list_for_decision(self, decision_id: UUID) -> list[DecisionReview]:
         self._require_decision(decision_id)

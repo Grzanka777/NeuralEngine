@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from neural_engine.core.paths import NeuralPaths, resolve_neural_paths
+from neural_engine.ports.brain_write_scope import WriteScope, uncoordinated_write
 
 BRAIN_FORMAT_VERSION = "1.0.0"
 
@@ -28,26 +29,27 @@ class Brain:
     def __init__(self, paths: NeuralPaths | None = None) -> None:
         self.paths = paths if paths is not None else resolve_neural_paths()
 
-    def initialize(self) -> None:
+    def initialize(self, write_scope: WriteScope = uncoordinated_write) -> None:
         if self.paths.is_override:
             self.paths.require_available(operation="initialization", writable=True)
         else:
             self.paths.HOME.mkdir(parents=True, exist_ok=True)
 
-        directories: list[Path] = [
-            self.paths.BRAIN,
-            *(path for _, path in self.paths.record_stores),
-            self.paths.PROJECTS,
-            self.paths.LOGS,
-        ]
+        with write_scope(None):
+            directories: list[Path] = [
+                self.paths.BRAIN,
+                *(path for _, path in self.paths.record_stores),
+                self.paths.PROJECTS,
+                self.paths.LOGS,
+            ]
 
-        for directory in directories:
-            directory.mkdir(exist_ok=True)
+            for directory in directories:
+                directory.mkdir(exist_ok=True)
 
-        self.paths.VERSION.write_text(f"{BRAIN_FORMAT_VERSION}\n")
+            self.paths.VERSION.write_text(f"{BRAIN_FORMAT_VERSION}\n")
 
-        if not self.paths.CONFIG.exists():
-            self.paths.CONFIG.write_text("# Neural Engine configuration\n")
+            if not self.paths.CONFIG.exists():
+                self.paths.CONFIG.write_text("# Neural Engine configuration\n")
 
     def status(self) -> BrainStatus:
         home_exists = self.paths.HOME.exists()

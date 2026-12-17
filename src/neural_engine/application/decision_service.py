@@ -4,7 +4,9 @@ from neural_engine.domain import Decision, EvidenceReference
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 from neural_engine.ports.decision_repository import DecisionRepository
 from neural_engine.ports.observation_repository import ObservationRepository
 
@@ -118,43 +120,79 @@ class DecisionService:
         supersedes_decision_id: UUID | None = None,
         tags: list[str] | None = None,
     ) -> Decision:
-        candidate = Decision(
-            project_key=project_key,
-            title=title,
-            objective=objective,
-            context_summary=context_summary,
-            alternatives=tuple(alternatives),
-            proposed_option=proposed_option,
-            rationale=rationale,
-            observation_ids=tuple(observation_ids or []),
-            evidence_references=tuple(evidence_references or []),
-            proposed_by=proposed_by,
-            supersedes_decision_id=supersedes_decision_id,
-            idempotency_key=idempotency_key,
-            tags=tuple(tags or []),
+        return self.add_with_admission(
+            project_key,
+            title,
+            objective,
+            context_summary,
+            alternatives,
+            proposed_option,
+            rationale,
+            proposed_by,
+            idempotency_key,
+            observation_ids,
+            evidence_references,
+            supersedes_decision_id,
+            tags,
+            owner=None,
         )
 
-        self._validate_observations(candidate.observation_ids)
-        self._validate_superseded_decision(candidate)
-
-        decisions = self._decision_repository.load_all()
-        existing = self._find_by_idempotency_key(decisions, candidate)
-        if existing is not None:
-            if self._semantic_payload(existing) == self._semantic_payload(candidate):
-                return existing
-
-            raise DecisionIdempotencyConflictError(
-                project_key=candidate.project_key,
-                idempotency_key=candidate.idempotency_key,
+    def add_with_admission(
+        self,
+        project_key: str,
+        title: str,
+        objective: str,
+        context_summary: str,
+        alternatives: list[str],
+        proposed_option: str,
+        rationale: str,
+        proposed_by: str,
+        idempotency_key: str,
+        observation_ids: list[UUID] | None = None,
+        evidence_references: list[EvidenceReference] | None = None,
+        supersedes_decision_id: UUID | None = None,
+        tags: list[str] | None = None,
+        *,
+        owner: BrainWriteLease | None,
+    ) -> Decision:
+        with controlled_write(self._mutation_coordinator, owner) as lease:
+            candidate = Decision(
+                project_key=project_key,
+                title=title,
+                objective=objective,
+                context_summary=context_summary,
+                alternatives=tuple(alternatives),
+                proposed_option=proposed_option,
+                rationale=rationale,
+                observation_ids=tuple(observation_ids or []),
+                evidence_references=tuple(evidence_references or []),
+                proposed_by=proposed_by,
+                supersedes_decision_id=supersedes_decision_id,
+                idempotency_key=idempotency_key,
+                tags=tuple(tags or []),
             )
 
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(candidate)
-            )
-        else:
-            self._decision_repository.save(candidate)
-        return candidate
+            self._validate_observations(candidate.observation_ids)
+            self._validate_superseded_decision(candidate)
+
+            decisions = self._decision_repository.load_all()
+            existing = self._find_by_idempotency_key(decisions, candidate)
+            if existing is not None:
+                if self._semantic_payload(existing) == self._semantic_payload(candidate):
+                    return existing
+
+                raise DecisionIdempotencyConflictError(
+                    project_key=candidate.project_key,
+                    idempotency_key=candidate.idempotency_key,
+                )
+
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(candidate), owner=lease
+                )
+            else:
+                self._decision_repository.save(candidate)
+            return candidate
 
     def list_decisions(self, project_key: str | None = None) -> list[Decision]:
         decisions = self._decision_repository.load_all()

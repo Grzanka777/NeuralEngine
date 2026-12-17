@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
@@ -53,7 +54,9 @@ from neural_engine.domain import (
     PlaybookRun,
 )
 from neural_engine.infrastructure.durability import atomic_replace_bytes, create_once_bytes
+from neural_engine.infrastructure.local_brain_write_scope import local_brain_write
 from neural_engine.ports.brain_trust_adoption import BrainTrustAdoptionCoordinator
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 
 
 class _RecordWithId(Protocol):
@@ -179,151 +182,160 @@ class LocalBrainTrustAdoptionCoordinator(BrainTrustAdoptionCoordinator):
             transition_id=self._transition_id_factory(),
         )
 
-    def execute(self, prepared: PreparedAdoption, confirmation: str) -> AdoptionResult:
+    def admit(
+        self, owner: BrainWriteLease | None = None
+    ) -> AbstractContextManager[BrainWriteLease]:
+        return local_brain_write(self._paths, owner)
+
+    def execute(
+        self, prepared: PreparedAdoption, confirmation: str, *, owner: BrainWriteLease | None = None
+    ) -> AdoptionResult:
         """Revalidate the prepared plan and execute durable steps A1 through A6."""
 
-        current = self.plan(prepared.plan.backup_evidence)
-        if not current.eligible:
-            raise AdoptionNotEligibleError(current.blockers)
-        if current.record_snapshot != prepared.plan.record_snapshot:
-            raise AdoptionManualInterventionError(
-                "record bytes or topology changed after the identity-bound plan"
-            )
-        if confirmation != prepared.confirmation_token:
-            raise AdoptionAuthorizationError(
-                f"expected exact confirmation {prepared.confirmation_token}"
-            )
+        with self.admit(owner):
+            current = self.plan(prepared.plan.backup_evidence)
+            if not current.eligible:
+                raise AdoptionNotEligibleError(current.blockers)
+            if current.record_snapshot != prepared.plan.record_snapshot:
+                raise AdoptionManualInterventionError(
+                    "record bytes or topology changed after the identity-bound plan"
+                )
+            if confirmation != prepared.confirmation_token:
+                raise AdoptionAuthorizationError(
+                    f"expected exact confirmation {prepared.confirmation_token}"
+                )
 
-        metadata = self._adoption_metadata(prepared)
-        pending_bytes = _model_bytes(metadata)
-        final_metadata = metadata.model_copy(update={"pending_transition": None})
-        final_bytes = _model_bytes(final_metadata)
-        binding = ExternalTrustBinding(
-            binding_format=BRAIN_TRUST_BINDING_FORMAT,
-            expected_brain_id=prepared.brain_id,
-            accepted_generation=1,
-        )
-        binding_bytes = _model_bytes(binding)
+            metadata = self._adoption_metadata(prepared)
+            pending_bytes = _model_bytes(metadata)
+            final_metadata = metadata.model_copy(update={"pending_transition": None})
+            final_bytes = _model_bytes(final_metadata)
+            binding = ExternalTrustBinding(
+                binding_format=BRAIN_TRUST_BINDING_FORMAT,
+                expected_brain_id=prepared.brain_id,
+                accepted_generation=1,
+            )
+            binding_bytes = _model_bytes(binding)
 
-        self._publish_metadata_marker(metadata, pending_bytes)
-        self._verify_metadata_marker(metadata, pending_bytes, prepared.plan.record_snapshot)
-        self._publish_binding(binding, binding_bytes)
-        self._verify_binding(binding, binding_bytes)
-        self._clear_marker(
-            metadata,
-            final_metadata,
-            final_bytes,
-            binding,
-            binding_bytes,
-            pending_bytes,
-            prepared.plan.record_snapshot,
-        )
-        self._verify_final(
-            final_metadata,
-            final_bytes,
-            binding,
-            binding_bytes,
-            prepared.plan.record_snapshot,
-        )
-        return self._result(prepared, len(prepared.plan.record_snapshot))
+            self._publish_metadata_marker(metadata, pending_bytes)
+            self._verify_metadata_marker(metadata, pending_bytes, prepared.plan.record_snapshot)
+            self._publish_binding(binding, binding_bytes)
+            self._verify_binding(binding, binding_bytes)
+            self._clear_marker(
+                metadata,
+                final_metadata,
+                final_bytes,
+                binding,
+                binding_bytes,
+                pending_bytes,
+                prepared.plan.record_snapshot,
+            )
+            self._verify_final(
+                final_metadata,
+                final_bytes,
+                binding,
+                binding_bytes,
+                prepared.plan.record_snapshot,
+            )
+            return self._result(prepared, len(prepared.plan.record_snapshot))
 
     def recover(self, authorization: str) -> AdoptionResult:
         """Continue only exact persisted S1 or S2 adoption evidence."""
 
-        if authorization != "RECOVER ADOPTION":
-            raise AdoptionAuthorizationError("expected exact confirmation RECOVER ADOPTION")
+        with self.admit():
+            if authorization != "RECOVER ADOPTION":
+                raise AdoptionAuthorizationError("expected exact confirmation RECOVER ADOPTION")
 
-        state, metadata, binding = self._classify_evidence()
-        if (
-            state
-            not in {
-                AdoptionState.ADOPTION_PENDING_BINDING,
-                AdoptionState.ADOPTION_PENDING_FINALIZATION,
-            }
-            or metadata is None
-        ):
-            raise AdoptionManualInterventionError(
-                f"state {state.value} is not a recoverable adoption suffix"
-            )
-        try:
-            pending_bytes = self._paths.BRAIN_METADATA.read_bytes()
-        except OSError as error:
-            raise AdoptionManualInterventionError(
-                "adoption marker cannot be read before recovery"
-            ) from error
-
-        records = self._inspect_records()
-        if records.issues:
-            raise AdoptionManualInterventionError(
-                "record or topology validation failed: " + "; ".join(records.issues)
-            )
-        blockers: list[str] = []
-        self._home_ready(blockers)
-        self._brain_ready(blockers)
-        self._binding_parent_ready(blockers)
-        if blockers:
-            raise AdoptionNotEligibleError(tuple(dict.fromkeys(blockers)))
-
-        expected_binding = ExternalTrustBinding(
-            binding_format=BRAIN_TRUST_BINDING_FORMAT,
-            expected_brain_id=metadata.brain_id,
-            accepted_generation=1,
-        )
-        expected_binding_bytes = _model_bytes(expected_binding)
-        if state is AdoptionState.ADOPTION_PENDING_BINDING:
-            if binding is not None:
+            state, metadata, binding = self._classify_evidence()
+            if (
+                state
+                not in {
+                    AdoptionState.ADOPTION_PENDING_BINDING,
+                    AdoptionState.ADOPTION_PENDING_FINALIZATION,
+                }
+                or metadata is None
+            ):
                 raise AdoptionManualInterventionError(
-                    "binding appeared during pending-binding recovery"
+                    f"state {state.value} is not a recoverable adoption suffix"
                 )
-            self._publish_binding(expected_binding, expected_binding_bytes)
-            self._verify_binding(expected_binding, expected_binding_bytes)
-            binding_bytes = expected_binding_bytes
-        elif binding != expected_binding:
-            raise AdoptionManualInterventionError(
-                "pending-finalization binding does not exactly match metadata"
-            )
-        else:
             try:
-                binding_bytes = self._paths.TRUST_BINDING.read_bytes()
+                pending_bytes = self._paths.BRAIN_METADATA.read_bytes()
             except OSError as error:
                 raise AdoptionManualInterventionError(
-                    "pending-finalization binding cannot be read"
+                    "adoption marker cannot be read before recovery"
                 ) from error
-            self._verify_binding(expected_binding, binding_bytes)
 
-        final_metadata = metadata.model_copy(update={"pending_transition": None})
-        final_bytes = _model_bytes(final_metadata)
-        self._clear_marker(
-            metadata,
-            final_metadata,
-            final_bytes,
-            expected_binding,
-            binding_bytes,
-            pending_bytes,
-            records.snapshot,
-        )
-        self._verify_final(
-            final_metadata,
-            final_bytes,
-            expected_binding,
-            binding_bytes,
-            records.snapshot,
-        )
-        pending = metadata.pending_transition
-        if pending is None:
-            raise AdoptionManualInterventionError(
-                "recovery metadata lost its adoption transition before completion"
+            records = self._inspect_records()
+            if records.issues:
+                raise AdoptionManualInterventionError(
+                    "record or topology validation failed: " + "; ".join(records.issues)
+                )
+            blockers: list[str] = []
+            self._home_ready(blockers)
+            self._brain_ready(blockers)
+            self._binding_parent_ready(blockers)
+            if blockers:
+                raise AdoptionNotEligibleError(tuple(dict.fromkeys(blockers)))
+
+            expected_binding = ExternalTrustBinding(
+                binding_format=BRAIN_TRUST_BINDING_FORMAT,
+                expected_brain_id=metadata.brain_id,
+                accepted_generation=1,
             )
-        return AdoptionResult(
-            state=AdoptionState.TRUSTED_CURRENT,
-            brain_id=metadata.brain_id,
-            transition_id=pending.transition_id,
-            generation=1,
-            record_count=len(records.snapshot),
-            neural_home=self._paths.HOME,
-            brain_path=self._paths.BRAIN,
-            binding_path=self._paths.TRUST_BINDING,
-        )
+            expected_binding_bytes = _model_bytes(expected_binding)
+            if state is AdoptionState.ADOPTION_PENDING_BINDING:
+                if binding is not None:
+                    raise AdoptionManualInterventionError(
+                        "binding appeared during pending-binding recovery"
+                    )
+                self._publish_binding(expected_binding, expected_binding_bytes)
+                self._verify_binding(expected_binding, expected_binding_bytes)
+                binding_bytes = expected_binding_bytes
+            elif binding != expected_binding:
+                raise AdoptionManualInterventionError(
+                    "pending-finalization binding does not exactly match metadata"
+                )
+            else:
+                try:
+                    binding_bytes = self._paths.TRUST_BINDING.read_bytes()
+                except OSError as error:
+                    raise AdoptionManualInterventionError(
+                        "pending-finalization binding cannot be read"
+                    ) from error
+                self._verify_binding(expected_binding, binding_bytes)
+
+            final_metadata = metadata.model_copy(update={"pending_transition": None})
+            final_bytes = _model_bytes(final_metadata)
+            self._clear_marker(
+                metadata,
+                final_metadata,
+                final_bytes,
+                expected_binding,
+                binding_bytes,
+                pending_bytes,
+                records.snapshot,
+            )
+            self._verify_final(
+                final_metadata,
+                final_bytes,
+                expected_binding,
+                binding_bytes,
+                records.snapshot,
+            )
+            pending = metadata.pending_transition
+            if pending is None:
+                raise AdoptionManualInterventionError(
+                    "recovery metadata lost its adoption transition before completion"
+                )
+            return AdoptionResult(
+                state=AdoptionState.TRUSTED_CURRENT,
+                brain_id=metadata.brain_id,
+                transition_id=pending.transition_id,
+                generation=1,
+                record_count=len(records.snapshot),
+                neural_home=self._paths.HOME,
+                brain_path=self._paths.BRAIN,
+                binding_path=self._paths.TRUST_BINDING,
+            )
 
     def _adoption_metadata(self, prepared: PreparedAdoption) -> BrainMetadata:
         transition = PendingTransition(

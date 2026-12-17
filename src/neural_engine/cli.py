@@ -1,6 +1,7 @@
 import re
 import time
 from datetime import datetime
+from functools import partial
 from math import isfinite
 from pathlib import Path
 from typing import Annotated, cast
@@ -25,7 +26,6 @@ from neural_engine.application.brain_trust_adoption import (
 from neural_engine.application.brain_trust_inspector import BrainTrustInspection
 from neural_engine.application.brain_trust_transition import (
     BrainTrustMutationError,
-    BrainTrustRecoveryError,
 )
 from neural_engine.application.container import Container
 from neural_engine.application.decision_acceptance_service import (
@@ -171,6 +171,7 @@ from neural_engine.domain.opencode_compatibility import (
     OpencodeCompatibilityState,
 )
 from neural_engine.domain.opencode_context import ContextPressureLevel
+from neural_engine.infrastructure.local_brain_write_scope import local_brain_write
 from neural_engine.infrastructure.local_development_evidence_source import (
     LocalDevelopmentEvidenceSourceError,
 )
@@ -301,10 +302,10 @@ def init() -> None:
 
     try:
         paths = resolve_neural_paths()
-        Brain(paths).initialize()
+        Brain(paths).initialize(partial(local_brain_write, paths))
     except NeuralHomeError as error:
         _exit_neural_home_error(error)
-    except OSError as error:
+    except (OSError, BrainTrustMutationError) as error:
         console.print(f"[red]Neural home initialization failed: {error}[/red]")
         raise typer.Exit(code=1) from error
 
@@ -626,7 +627,7 @@ def recover_brain() -> None:
         transition_id = (
             container.brain_trust_recovery_coordinator().recover_pending_knowledge_create()
         )
-    except BrainTrustRecoveryError as error:
+    except BrainTrustMutationError as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(code=1) from error
 
@@ -686,17 +687,18 @@ def adopt_brain(
             _render_adoption_result("Brain Trust adoption recovered", result)
             return
 
-        prepared = coordinator.prepare(backup_evidence)
-        _render_adoption_plan(prepared.plan, brain_id=prepared.brain_id)
-        console.print(
-            "[yellow]This changes future controlled-mutation authority for this Brain.[/yellow]"
-        )
-        token = confirmation
-        if token is None:
-            token = typer.prompt(f"Type {prepared.confirmation_token} to continue")
-        result = coordinator.execute(prepared, token)
-        _render_adoption_result("Brain Trust adoption completed", result)
-    except BrainTrustAdoptionError as error:
+        with coordinator.admit() as owner:
+            prepared = coordinator.prepare(backup_evidence)
+            _render_adoption_plan(prepared.plan, brain_id=prepared.brain_id)
+            console.print(
+                "[yellow]This changes future controlled-mutation authority for this Brain.[/yellow]"
+            )
+            token = confirmation
+            if token is None:
+                token = typer.prompt(f"Type {prepared.confirmation_token} to continue")
+            result = coordinator.execute(prepared, token, owner=owner)
+            _render_adoption_result("Brain Trust adoption completed", result)
+    except (BrainTrustAdoptionError, BrainTrustMutationError) as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(code=1) from error
 

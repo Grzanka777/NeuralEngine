@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Protocol
 
@@ -8,6 +9,7 @@ from neural_engine.application.brain_trust_adoption import (
     AdoptionResult,
     PreparedAdoption,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 
 
 class BrainTrustAdoptionCoordinator(Protocol):
@@ -19,7 +21,13 @@ class BrainTrustAdoptionCoordinator(Protocol):
     def prepare(self, backup_evidence: Path | None = None) -> PreparedAdoption:
         """Run final preflight and generate an in-memory identity-bound plan."""
 
-    def execute(self, prepared: PreparedAdoption, confirmation: str) -> AdoptionResult:
+    def admit(
+        self, owner: BrainWriteLease | None = None
+    ) -> AbstractContextManager[BrainWriteLease]: ...
+
+    def execute(
+        self, prepared: PreparedAdoption, confirmation: str, *, owner: BrainWriteLease | None = None
+    ) -> AdoptionResult:
         """Revalidate and execute A1-A6 after exact authorization."""
 
     def recover(self, authorization: str) -> AdoptionResult:

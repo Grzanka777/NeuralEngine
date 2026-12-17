@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import stat
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -68,10 +69,12 @@ from neural_engine.infrastructure.json_playbook_revision_repository import (
     JsonPlaybookRevisionRepository,
 )
 from neural_engine.infrastructure.json_playbook_run_repository import JsonPlaybookRunRepository
+from neural_engine.infrastructure.local_brain_write_scope import local_brain_write
 from neural_engine.ports.brain_trust_transition import (
     ControlledMutationTarget,
     WriteBytes,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,68 +114,80 @@ class LocalBrainTrustTransitionCoordinator:
         self._transition_id_factory = transition_id_factory
         self._post_write_verifier = post_write_verifier
 
-    def execute(self, target: ControlledMutationTarget) -> None:
-        inspection = self._inspector.inspect_paths(self._paths)
-        self._require_trusted_current(inspection)
+    def admit(
+        self, owner: BrainWriteLease | None = None
+    ) -> AbstractContextManager[BrainWriteLease]:
+        return local_brain_write(self._paths, owner)
 
-        metadata = self._read_metadata()
-        binding = self._read_binding()
-        if metadata.brain_id != binding.expected_brain_id:
-            raise BrainTrustMutationNotPermittedError(
-                BrainTrustState.FOREIGN,
-                ("identity changed after trust inspection",),
+    def execute(
+        self, target: ControlledMutationTarget, *, owner: BrainWriteLease | None = None
+    ) -> None:
+        with self.admit(owner):
+            inspection = self._inspector.inspect_paths(self._paths)
+            self._require_trusted_current(inspection)
+
+            metadata = self._read_metadata()
+            binding = self._read_binding()
+            if metadata.brain_id != binding.expected_brain_id:
+                raise BrainTrustMutationNotPermittedError(
+                    BrainTrustState.FOREIGN,
+                    ("identity changed after trust inspection",),
+                )
+            if metadata.generation != binding.accepted_generation:
+                raise BrainTrustMutationNotPermittedError(
+                    BrainTrustState.RECOVERY_REQUIRED,
+                    ("generation changed after trust inspection",),
+                )
+
+            target_path = self._target_path(target.relative_path)
+            descriptor = self._describe_target(target, target_path)
+            transition_id = self._transition_id_factory()
+            transition = PendingTransition(
+                transition_id=transition_id,
+                brain_id=metadata.brain_id,
+                from_generation=metadata.generation,
+                to_generation=metadata.generation + 1,
+                operation_kind=TransitionOperationKind.ORDINARY_MUTATION,
+                targets=(descriptor,),
             )
-        if metadata.generation != binding.accepted_generation:
-            raise BrainTrustMutationNotPermittedError(
-                BrainTrustState.RECOVERY_REQUIRED,
-                ("generation changed after trust inspection",),
-            )
 
-        target_path = self._target_path(target.relative_path)
-        descriptor = self._describe_target(target, target_path)
-        transition_id = self._transition_id_factory()
-        transition = PendingTransition(
-            transition_id=transition_id,
-            brain_id=metadata.brain_id,
-            from_generation=metadata.generation,
-            to_generation=metadata.generation + 1,
-            operation_kind=TransitionOperationKind.ORDINARY_MUTATION,
-            targets=(descriptor,),
-        )
+            try:
+                self._persist_metadata(
+                    metadata.model_copy(update={"pending_transition": transition})
+                )
 
-        try:
-            self._persist_metadata(metadata.model_copy(update={"pending_transition": transition}))
+                if target.action is TargetAction.REPLACE:
+                    self._verify_before(target_path, descriptor)
+                target.publish()
 
-            if target.action is TargetAction.REPLACE:
-                self._verify_before(target_path, descriptor)
-            target.publish()
+                self._verify_target(target_path, descriptor)
+                next_metadata = metadata.model_copy(
+                    update={
+                        "generation": transition.to_generation,
+                        "pending_transition": transition,
+                    }
+                )
+                self._persist_metadata(next_metadata)
+                self._verify_transition_state(target_path, descriptor, transition)
+                if self._post_write_verifier is not None:
+                    self._post_write_verifier()
 
-            self._verify_target(target_path, descriptor)
-            next_metadata = metadata.model_copy(
-                update={
-                    "generation": transition.to_generation,
-                    "pending_transition": transition,
-                }
-            )
-            self._persist_metadata(next_metadata)
-            self._verify_transition_state(target_path, descriptor, transition)
-            if self._post_write_verifier is not None:
-                self._post_write_verifier()
+                next_binding = binding.model_copy(
+                    update={"accepted_generation": transition.to_generation}
+                )
+                self._persist_binding(next_binding)
+                self._verify_binding(next_binding)
 
-            next_binding = binding.model_copy(
-                update={"accepted_generation": transition.to_generation}
-            )
-            self._persist_binding(next_binding)
-            self._verify_binding(next_binding)
-
-            self._persist_metadata(next_metadata.model_copy(update={"pending_transition": None}))
-            self._verify_final_state(target_path, descriptor, transition)
-        except Exception as error:
-            if isinstance(error, BrainTrustTransitionExecutionError):
-                raise
-            if isinstance(error, BrainTrustMutationError):
-                raise
-            raise BrainTrustTransitionExecutionError(transition_id, error) from error
+                self._persist_metadata(
+                    next_metadata.model_copy(update={"pending_transition": None})
+                )
+                self._verify_final_state(target_path, descriptor, transition)
+            except Exception as error:
+                if isinstance(error, BrainTrustTransitionExecutionError):
+                    raise
+                if isinstance(error, BrainTrustMutationError):
+                    raise
+                raise BrainTrustTransitionExecutionError(transition_id, error) from error
 
     def recover_pending_knowledge_create(self) -> UUID:
         """Complete one valid bounded CREATE or proposal REPLACE suffix.
@@ -185,42 +200,43 @@ class LocalBrainTrustTransitionCoordinator:
         only verifies and completes forward S2-S4 suffixes.
         """
 
-        try:
-            metadata = self._read_metadata()
-        except Exception as error:
-            raise BrainTrustUnsafeRecoveryError("Brain metadata cannot be parsed") from error
+        with self.admit():
+            try:
+                metadata = self._read_metadata()
+            except Exception as error:
+                raise BrainTrustUnsafeRecoveryError("Brain metadata cannot be parsed") from error
 
-        transition = metadata.pending_transition
-        if transition is None:
-            raise BrainTrustNoRecoverableTransitionError
+            transition = metadata.pending_transition
+            if transition is None:
+                raise BrainTrustNoRecoverableTransitionError
 
-        try:
-            binding = self._read_binding()
-        except Exception as error:
-            raise BrainTrustUnsafeRecoveryError(
-                "external trust binding cannot be parsed"
-            ) from error
+            try:
+                binding = self._read_binding()
+            except Exception as error:
+                raise BrainTrustUnsafeRecoveryError(
+                    "external trust binding cannot be parsed"
+                ) from error
 
-        target_path, descriptor = self._validate_recovery_evidence(
-            metadata,
-            binding,
-            transition,
-        )
-
-        try:
-            self._recover_suffix(
+            target_path, descriptor = self._validate_recovery_evidence(
                 metadata,
                 binding,
                 transition,
-                target_path,
-                descriptor,
             )
-        except BrainTrustRecoveryError:
-            raise
-        except Exception as error:
-            raise BrainTrustRecoveryExecutionError(transition.transition_id, error) from error
 
-        return transition.transition_id
+            try:
+                self._recover_suffix(
+                    metadata,
+                    binding,
+                    transition,
+                    target_path,
+                    descriptor,
+                )
+            except BrainTrustRecoveryError:
+                raise
+            except Exception as error:
+                raise BrainTrustRecoveryExecutionError(transition.transition_id, error) from error
+
+            return transition.transition_id
 
     @staticmethod
     def _require_trusted_current(inspection: BrainTrustInspection) -> None:

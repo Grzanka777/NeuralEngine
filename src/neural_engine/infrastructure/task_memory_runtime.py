@@ -18,6 +18,7 @@ from neural_engine.application.brain_context_service import (
     BrainContextError,
     BrainContextIntegrityError,
 )
+from neural_engine.application.brain_trust_transition import BrainTrustAdmissionError
 from neural_engine.application.task_memory_service import (
     Contract,
     Digest,
@@ -32,9 +33,11 @@ from neural_engine.application.task_memory_service import (
     VerifiedTaskResult,
     Verifier,
 )
-from neural_engine.core.paths import NeuralHomeError
+from neural_engine.core.paths import NeuralHomeError, resolve_neural_paths
 from neural_engine.domain import EvidenceReference
+from neural_engine.infrastructure.brain_write_admission import BrainAdmissionBusy
 from neural_engine.infrastructure.durability import create_once_bytes
+from neural_engine.infrastructure.local_brain_write_scope import local_brain_write
 
 _TASK = re.compile(r"Read and execute:[ \t]*\n[ \t]*(\.agent-work/prompts/([\w.-]+)\.md)")
 _MAX_RECEIPT = 32_768
@@ -305,21 +308,29 @@ class TaskMemoryRuntime:
             content_hash=result.admission.task_sha256,
             source=f"verifier-sha256:{result.verification_sha256}",
         )
-        # Serialize task-memory apply calls even when different policies select this Brain.
         brain_home = _canonical_directory(self.policy.brain_home)
-        descriptor = os.open(brain_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        paths = resolve_neural_paths(environ={"NEURAL_HOME": str(brain_home)})
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            return service().apply(
-                self.policy.project,
-                result.learning,
-                evidence,
-                result.brain_id,
-                result.evidence,
-                authority_confirmed=True,
-            )
-        finally:
-            os.close(descriptor)
+            # Global order: Brain anchor, then the Task Memory home directory.
+            with local_brain_write(paths) as owner:
+                descriptor = os.open(brain_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                    return service().apply_with_admission(
+                        self.policy.project,
+                        result.learning,
+                        evidence,
+                        result.brain_id,
+                        result.evidence,
+                        authority_confirmed=True,
+                        owner=owner,
+                    )
+                finally:
+                    os.close(descriptor)
+        except BrainTrustAdmissionError as error:
+            if isinstance(error.__cause__, BrainAdmissionBusy):
+                raise TaskMemoryError("BRAIN_WRITE_ADMISSION_BUSY") from error
+            raise TaskMemoryError("BRAIN_WRITE_ADMISSION_FAILED") from error
 
     def _verified_evidence(self, verified: VerifiedTaskResult) -> EvidenceReference:
         if verified.evidence_path is None or verified.evidence_sha256 is None:

@@ -156,6 +156,7 @@ class Container:
             scoped.decision_outcome_service(),
             scoped.decision_review_service(),
             scoped.experience_service(),
+            write_scope=scoped.brain_trust_transition_coordinator().admit,
         )
 
     def planner_context_service(self) -> PlannerContextService:
@@ -180,6 +181,7 @@ class Container:
             scoped.decision_service(),
             scoped.experience_service(),
             scoped.knowledge_service(),
+            write_scope=scoped.brain_trust_transition_coordinator().admit,
         )
 
     def opencode_handoff_service(self) -> OpencodeHandoffService:

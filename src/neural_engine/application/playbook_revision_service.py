@@ -8,6 +8,7 @@ from neural_engine.domain import EvolutionProposalStatus, PlaybookRevision
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledMutationTarget,
+    controlled_write,
 )
 from neural_engine.ports.evolution_proposal_repository import (
     EvolutionProposalRepository,
@@ -124,29 +125,30 @@ class PlaybookRevisionService:
         notes: str | None = None,
         tags: list[str] | None = None,
     ) -> PlaybookRevision:
-        self._validate(playbook_id, proposal_id, steps, success_criteria, knowledge_ids)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            self._validate(playbook_id, proposal_id, steps, success_criteria, knowledge_ids)
 
-        revision = PlaybookRevision(
-            playbook_id=playbook_id,
-            proposal_id=proposal_id,
-            title=title,
-            situation=situation,
-            objective=objective,
-            steps=steps,
-            success_criteria=success_criteria,
-            knowledge_ids=knowledge_ids,
-            notes=notes,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(revision)
+            revision = PlaybookRevision(
+                playbook_id=playbook_id,
+                proposal_id=proposal_id,
+                title=title,
+                situation=situation,
+                objective=objective,
+                steps=steps,
+                success_criteria=success_criteria,
+                knowledge_ids=knowledge_ids,
+                notes=notes,
+                tags=tags or [],
             )
-        else:
-            self._revision_repository.save(revision)
 
-        return revision
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(revision), owner=lease
+                )
+            else:
+                self._revision_repository.save(revision)
+
+            return revision
 
     def list_revisions(self) -> list[PlaybookRevision]:
         return self._revision_repository.load_all()

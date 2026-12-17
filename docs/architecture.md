@@ -320,6 +320,48 @@ rebind, Model B, a central repository guard, a generic transaction/recovery
 engine, and real Brain writes. Adoption is a separate bounded local procedure
 described below; it is not ordinary mutation recovery.
 
+## Local Brain write admission
+
+Owner decisions A and A1 define exclusion per effective OS UID on a single host.
+All supported Brain writes, including initialization, adoption, recovery, Task
+Memory and development-evidence apply, share
+`/var/lib/neuralengine/admission/<effective-UID>.lock` regardless of HOME, XDG or
+NEURAL_HOME. Read-only operations stay unlocked. Acquire before decision-relevant
+Brain reads and hold through verification. Task Memory takes the anchor before
+its directory lock. Its receipt lock stays separate.
+
+Before the first write, including `neural init` and portable deployments, an
+administrator runs `python3 scripts/provision-brain-admission.py --uid <UID>` as
+root with the explicit numeric writer UID. The directory is root:root 0755 and
+the single-link regular anchor belongs to the target UID with mode 0600. A missing
+or unsafe anchor prevents writes. Provisioning preserves an existing valid
+anchor and rejects invalid state. The filesystem must be local and enforce
+flock, Unix ownership and stable file identity in one shared mount namespace.
+First provisioning also requires Linux `renameat2(RENAME_NOREPLACE)` and
+file and directory fsync support. The script syncs managed directories and
+their parent entries, syncs the prepared single-link file, publishes it
+atomically, then syncs the containing directory before reporting success.
+
+After interruption, rerun provisioning with the same UID. A valid published
+anchor is preserved and its directory is synced again, including when a
+prior run published the anchor but did not confirm durability. Before
+publication, abrupt termination can leave an unpublished
+`.<UID>.lock.tmp-*` file. Reruns ignore these files and clean up only their own
+temporary names. An administrator may remove confirmed orphan temporary files
+after all provisioning processes have stopped. An invalid final anchor or
+unsafe managed directory requires explicit administrative inspection and
+repair. Provisioning never removes or replaces the final anchor.
+
+Stop all participating writers before any administrative replacement or repair.
+Back up Brain and trust-binding state independently of the anchor. During
+rollback preserve the anchor inode and avoid mixing versions with different
+locking contracts. Provisioning does not repair or restore Brain.
+
+Personal and Work Brain deployments are independent. Cross-host Brain
+synchronization, cross-UID shared-state writes, and writers ignoring the protocol
+are unsupported. Access to Brain and trust-binding files depends on their
+filesystem permissions and ACLs. The lock does not enforce data access policy.
+
 ## Bounded Brain Trust Adoption
 
 `neural brain adopt --plan`, `--confirm`, and `--recover` provide the narrow
