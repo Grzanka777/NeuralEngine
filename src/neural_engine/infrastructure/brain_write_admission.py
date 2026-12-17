@@ -5,13 +5,21 @@ It deliberately provides admission only: it does not inspect, create, migrate,
 repair, or retry Brain records, metadata, trust bindings, or recovery evidence.
 Choosing what to write inside the section remains the caller's responsibility.
 
-Anchor
-------
-The anchor is ``<resolved state home>/.brain-write.lock``. The resolved state
-home is the selected Neural home (``NeuralPaths.HOME``); the operating-system
-user home is never used as the containing directory. The state home must
-already exist. Admission does not create it and does not require ``brain/``,
-Brain metadata, or a trust binding, so it can wrap write paths that run before
+Production and legacy anchors
+-----------------------------
+Supported Brain writes use ``local_brain_write_scope``, which supplies the
+administratively provisioned single-host per-effective-UID anchor under
+``/var/lib/neuralengine/admission/``. The production adapter validates that
+path and fails closed if it is missing or unsafe. This module does not create
+the production anchor.
+
+The following auto-creation behavior applies to the legacy primitive when
+called without an explicit anchor. Its anchor is ``<resolved state home>/.brain-write.lock``.
+The resolved state home is the selected Neural home (``NeuralPaths.HOME``).
+The operating-system user home is allowed only as an explicit Neural home
+override. The state home must already exist. Admission does not create it and does not
+require ``brain/``, Brain metadata, or a trust binding, so it can wrap write paths
+that run before
 or independently of the Brain Trust lifecycle. The anchor file is created once
 with mode ``0600`` and is never unlinked or replaced by this module. First
 creation is published atomically: the file is created under a temporary name
@@ -183,13 +191,15 @@ class BrainWriteAdmission:
         mode: AdmissionMode,
         timeout: float = DEFAULT_ACQUISITION_TIMEOUT,
         parent: BrainWriteAdmission | None = None,
+        _anchor_path: Path | None = None,
     ) -> None:
         if mode not in ("exclusive", "shared"):
             raise BrainAdmissionModeError(f"Unsupported admission mode: {mode!r}.")
         self._timeout = _validated_timeout(timeout)
         self._mode = mode
         self._state_home = _resolve_state_home(state_home)
-        self._anchor_path = self._state_home / ANCHOR_FILENAME
+        self._selection = state_home
+        self._anchor_path = _anchor_path or self._state_home / ANCHOR_FILENAME
         self._parent = _validated_parent(parent)
         self._owner_pid = os.getpid()
         self._owner_thread = threading.current_thread()
@@ -207,7 +217,10 @@ class BrainWriteAdmission:
                 raise BrainAdmissionModeError(
                     "A shared admission context cannot be joined as exclusive."
                 )
-            if self._parent.anchor_path != self._anchor_path:
+            if (
+                self._parent.anchor_path != self._anchor_path
+                or self._parent.state_home != self._state_home
+            ):
                 raise BrainAdmissionContextError(
                     "A nested admission must target its owner's exact anchor."
                 )
@@ -319,10 +332,11 @@ class BrainWriteAdmission:
             )
         self.verify_anchor()
         return BrainWriteAdmission(
-            self._state_home,
+            self._selection,
             mode=mode,
             timeout=self._timeout,
             parent=self,
+            _anchor_path=self._anchor_path,
         )
 
     def _authorize_join(self, mode: AdmissionMode, anchor_path: Path) -> object:
@@ -427,7 +441,9 @@ def _resolve_state_home(state_home: NeuralPaths | Path) -> Path:
         user_home = Path(os.path.realpath(Path.home(), strict=True))
     except OSError:
         user_home = Path.home()
-    if resolved == user_home:
+    if resolved == user_home and not (
+        isinstance(state_home, NeuralPaths) and state_home.is_override
+    ):
         raise BrainAdmissionAnchorError("The operating-system user home is not a Brain state home.")
     return resolved
 
@@ -436,7 +452,9 @@ def _open_anchor(path: Path) -> int:
     flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
         descriptor = os.open(path, flags)
-    except FileNotFoundError:
+    except FileNotFoundError as error:
+        if path.name != ANCHOR_FILENAME:
+            raise _anchor_open_error(path, error) from error
         created_descriptor = _create_anchor_atomically(path, flags)
         if created_descriptor is not None:
             return created_descriptor

@@ -15,7 +15,9 @@ from neural_engine.domain import (
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 from neural_engine.ports.experience_repository import ExperienceRepository
 from neural_engine.ports.observation_repository import ObservationRepository
 
@@ -143,22 +145,23 @@ class ExperienceService:
         observation_ids: list[UUID] | None = None,
         tags: list[str] | None = None,
     ) -> Experience:
-        validated_observation_ids = observation_ids or []
-        self._validate_observation_ids(validated_observation_ids)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            validated_observation_ids = observation_ids or []
+            self._validate_observation_ids(validated_observation_ids)
 
-        experience = Experience(
-            title=title,
-            context=context,
-            action=action,
-            outcome=outcome,
-            result=result,
-            observation_ids=validated_observation_ids,
-            tags=tags or [],
-        )
+            experience = Experience(
+                title=title,
+                context=context,
+                action=action,
+                outcome=outcome,
+                result=result,
+                observation_ids=validated_observation_ids,
+                tags=tags or [],
+            )
 
-        self._publish(experience)
+            self._publish(experience, lease)
 
-        return experience
+            return experience
 
     def add_from_observation(
         self,
@@ -169,24 +172,25 @@ class ExperienceService:
         result: ExperienceResult,
         tags: list[str] | None = None,
     ) -> Experience:
-        observation = self._observation_repository.get_by_id(observation_id)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            observation = self._observation_repository.get_by_id(observation_id)
 
-        if observation is None:
-            raise ObservationNotFoundError(observation_id)
+            if observation is None:
+                raise ObservationNotFoundError(observation_id)
 
-        experience = Experience(
-            title=title,
-            context=observation.content,
-            action=action,
-            outcome=outcome,
-            result=result,
-            observation_ids=[observation.id],
-            tags=tags or [],
-        )
+            experience = Experience(
+                title=title,
+                context=observation.content,
+                action=action,
+                outcome=outcome,
+                result=result,
+                observation_ids=[observation.id],
+                tags=tags or [],
+            )
 
-        self._publish(experience)
+            self._publish(experience, lease)
 
-        return experience
+            return experience
 
     def add_from_decision_review(
         self,
@@ -203,52 +207,88 @@ class ExperienceService:
         observation_ids: list[UUID] | None = None,
         tags: list[str] | None = None,
     ) -> Experience:
-        self._validate_source_selectors(source_selectors)
-        promoted_by, promotion_reason, idempotency_key = DecisionReviewPromotion.normalize_metadata(
-            promoted_by, promotion_reason, idempotency_key
+        return self.add_from_decision_review_with_admission(
+            decision_review_id,
+            source_selectors,
+            promoted_by,
+            promotion_reason,
+            idempotency_key,
+            title,
+            context,
+            action,
+            outcome,
+            result,
+            observation_ids,
+            tags,
+            owner=None,
         )
 
-        review = self._decision_review_service.show(decision_review_id)
-        source_statements = self._copy_source_statements(review, source_selectors)
-        validated_observation_ids = observation_ids or []
-        self._validate_observation_ids(validated_observation_ids)
-        candidate = Experience(
-            title=title,
-            context=context,
-            action=action,
-            outcome=outcome,
-            result=result,
-            observation_ids=validated_observation_ids,
-            tags=tags or [],
-            decision_review_promotion=DecisionReviewPromotion(
-                decision_review_id=review.id,
-                source_statements=source_statements,
-                promoted_by=promoted_by,
-                promotion_reason=promotion_reason,
-                idempotency_key=idempotency_key,
-            ),
-        )
-
-        existing = self._find_promotion_by_idempotency_key(
-            self._experience_repository.load_all(), candidate
-        )
-        if existing is not None:
-            self._validate_promotion_integrity(existing)
-            if self._semantic_payload(existing) == self._semantic_payload(candidate):
-                return existing
-            promotion = candidate.decision_review_promotion
-            assert promotion is not None
-            raise DecisionReviewPromotionIdempotencyConflictError(
-                promotion.decision_review_id, promotion.idempotency_key
+    def add_from_decision_review_with_admission(
+        self,
+        decision_review_id: UUID,
+        source_selectors: list[DecisionReviewPromotionSelector],
+        promoted_by: str,
+        promotion_reason: str,
+        idempotency_key: str,
+        title: str,
+        context: str,
+        action: str,
+        outcome: str,
+        result: ExperienceResult,
+        observation_ids: list[UUID] | None = None,
+        tags: list[str] | None = None,
+        *,
+        owner: BrainWriteLease | None,
+    ) -> Experience:
+        with controlled_write(self._mutation_coordinator, owner) as lease:
+            self._validate_source_selectors(source_selectors)
+            promoted_by, promotion_reason, idempotency_key = (
+                DecisionReviewPromotion.normalize_metadata(
+                    promoted_by, promotion_reason, idempotency_key
+                )
             )
 
-        self._publish(candidate)
-        return candidate
+            review = self._decision_review_service.show(decision_review_id)
+            source_statements = self._copy_source_statements(review, source_selectors)
+            validated_observation_ids = observation_ids or []
+            self._validate_observation_ids(validated_observation_ids)
+            candidate = Experience(
+                title=title,
+                context=context,
+                action=action,
+                outcome=outcome,
+                result=result,
+                observation_ids=validated_observation_ids,
+                tags=tags or [],
+                decision_review_promotion=DecisionReviewPromotion(
+                    decision_review_id=review.id,
+                    source_statements=source_statements,
+                    promoted_by=promoted_by,
+                    promotion_reason=promotion_reason,
+                    idempotency_key=idempotency_key,
+                ),
+            )
 
-    def _publish(self, experience: Experience) -> None:
+            existing = self._find_promotion_by_idempotency_key(
+                self._experience_repository.load_all(), candidate
+            )
+            if existing is not None:
+                self._validate_promotion_integrity(existing)
+                if self._semantic_payload(existing) == self._semantic_payload(candidate):
+                    return existing
+                promotion = candidate.decision_review_promotion
+                assert promotion is not None
+                raise DecisionReviewPromotionIdempotencyConflictError(
+                    promotion.decision_review_id, promotion.idempotency_key
+                )
+
+            self._publish(candidate, lease)
+            return candidate
+
+    def _publish(self, experience: Experience, lease: BrainWriteLease | None) -> None:
         if self._controlled_writer is not None and self._mutation_coordinator is not None:
             self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(experience)
+                self._controlled_writer.controlled_create_target(experience), owner=lease
             )
         else:
             self._experience_repository.save(experience)

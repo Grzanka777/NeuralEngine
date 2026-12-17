@@ -4,6 +4,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -53,6 +54,7 @@ from neural_engine.infrastructure.local_brain_trust_transition import (
     LocalBrainTrustTransitionCoordinator,
     TransitionPersistence,
 )
+from neural_engine.infrastructure.local_brain_write_scope import local_brain_write
 from neural_engine.ports.brain_trust_transition import ControlledMutationTarget
 
 BRAIN_ID = UUID("11111111-1111-4111-8111-111111111111")
@@ -80,7 +82,7 @@ def _fixture(tmp_path: Path) -> TrustFixture:
     home = tmp_path / "neural-home"
     home.mkdir()
     paths = resolve_neural_paths(environ={"NEURAL_HOME": str(home)})
-    Brain(paths).initialize()
+    Brain(paths).initialize(partial(local_brain_write, paths))
     binding_path = tmp_path / "binding.json"
     return TrustFixture(paths, binding_path)
 

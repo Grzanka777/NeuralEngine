@@ -8,6 +8,7 @@ from neural_engine.domain import (
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
 from neural_engine.ports.evolution_proposal_repository import (
     EvolutionProposalRepository,
@@ -167,34 +168,35 @@ class PlaybookRevisionActivationService:
         notes: str | None = None,
         tags: list[str] | None = None,
     ) -> PlaybookRevisionActivation:
-        self._validate(
-            playbook_id=playbook_id,
-            revision_id=revision_id,
-            proposal_id=proposal_id,
-            decision=decision,
-            previous_revision_id=previous_revision_id,
-        )
-
-        activation = PlaybookRevisionActivation(
-            playbook_id=playbook_id,
-            revision_id=revision_id,
-            proposal_id=proposal_id,
-            decision=decision,
-            reason=reason,
-            previous_revision_id=previous_revision_id,
-            decided_by=decided_by,
-            notes=notes,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(activation)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            self._validate(
+                playbook_id=playbook_id,
+                revision_id=revision_id,
+                proposal_id=proposal_id,
+                decision=decision,
+                previous_revision_id=previous_revision_id,
             )
-        else:
-            self._activation_repository.save(activation)
 
-        return activation
+            activation = PlaybookRevisionActivation(
+                playbook_id=playbook_id,
+                revision_id=revision_id,
+                proposal_id=proposal_id,
+                decision=decision,
+                reason=reason,
+                previous_revision_id=previous_revision_id,
+                decided_by=decided_by,
+                notes=notes,
+                tags=tags or [],
+            )
+
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(activation), owner=lease
+                )
+            else:
+                self._activation_repository.save(activation)
+
+            return activation
 
     def list_for_playbook(self, playbook_id: UUID) -> list[PlaybookRevisionActivation]:
         if self._playbook_repository.get_by_id(playbook_id) is None:

@@ -6,6 +6,7 @@ from neural_engine.domain import Playbook
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
 from neural_engine.ports.knowledge_repository import KnowledgeRepository
 from neural_engine.ports.playbook_repository import PlaybookRepository
@@ -63,27 +64,28 @@ class PlaybookService:
         constraints: list[str] | None = None,
         tags: list[str] | None = None,
     ) -> Playbook:
-        self._validate(knowledge_ids, steps)
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            self._validate(knowledge_ids, steps)
 
-        playbook = Playbook(
-            title=title,
-            situation=situation,
-            objective=objective,
-            steps=steps,
-            success_criteria=success_criteria,
-            constraints=constraints or [],
-            knowledge_ids=knowledge_ids,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(playbook)
+            playbook = Playbook(
+                title=title,
+                situation=situation,
+                objective=objective,
+                steps=steps,
+                success_criteria=success_criteria,
+                constraints=constraints or [],
+                knowledge_ids=knowledge_ids,
+                tags=tags or [],
             )
-        else:
-            self._playbook_repository.save(playbook)
 
-        return playbook
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(playbook), owner=lease
+                )
+            else:
+                self._playbook_repository.save(playbook)
+
+            return playbook
 
     def list_playbooks(self) -> list[Playbook]:
         return self._playbook_repository.load_all()

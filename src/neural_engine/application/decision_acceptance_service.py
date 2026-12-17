@@ -4,7 +4,9 @@ from neural_engine.domain import DecisionAcceptance, EvidenceReference
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 from neural_engine.ports.decision_acceptance_repository import (
     DecisionAcceptanceRepository,
 )
@@ -82,50 +84,72 @@ class DecisionAcceptanceService:
         evidence_references: list[EvidenceReference] | None = None,
         tags: list[str] | None = None,
     ) -> DecisionAcceptance:
-        if self._decision_repository.get_by_id(decision_id) is None:
-            raise DecisionAcceptanceDecisionNotFoundError(decision_id)
-
-        candidate = DecisionAcceptance(
-            decision_id=decision_id,
-            accepted_by=accepted_by,
-            reason=reason,
-            evidence_references=tuple(evidence_references or []),
-            idempotency_key=idempotency_key,
-            tags=tuple(tags or []),
+        return self.accept_with_admission(
+            decision_id,
+            accepted_by,
+            reason,
+            idempotency_key,
+            evidence_references,
+            tags,
+            owner=None,
         )
-        acceptances = self._acceptance_repository.load_all()
 
-        existing_for_key = self._find_by_idempotency_key(acceptances, candidate)
-        if existing_for_key is not None:
-            if self._semantic_payload(existing_for_key) == self._semantic_payload(candidate):
-                return existing_for_key
+    def accept_with_admission(
+        self,
+        decision_id: UUID,
+        accepted_by: str,
+        reason: str,
+        idempotency_key: str,
+        evidence_references: list[EvidenceReference] | None = None,
+        tags: list[str] | None = None,
+        *,
+        owner: BrainWriteLease | None,
+    ) -> DecisionAcceptance:
+        with controlled_write(self._mutation_coordinator, owner) as lease:
+            if self._decision_repository.get_by_id(decision_id) is None:
+                raise DecisionAcceptanceDecisionNotFoundError(decision_id)
 
-            raise DecisionAcceptanceIdempotencyConflictError(
-                decision_id=candidate.decision_id,
-                idempotency_key=candidate.idempotency_key,
+            candidate = DecisionAcceptance(
+                decision_id=decision_id,
+                accepted_by=accepted_by,
+                reason=reason,
+                evidence_references=tuple(evidence_references or []),
+                idempotency_key=idempotency_key,
+                tags=tuple(tags or []),
             )
+            acceptances = self._acceptance_repository.load_all()
 
-        existing_for_decision = next(
-            (
-                acceptance
-                for acceptance in acceptances
-                if acceptance.decision_id == candidate.decision_id
-            ),
-            None,
-        )
-        if existing_for_decision is not None:
-            raise DecisionAlreadyAcceptedError(
-                decision_id=candidate.decision_id,
-                acceptance_id=existing_for_decision.id,
-            )
+            existing_for_key = self._find_by_idempotency_key(acceptances, candidate)
+            if existing_for_key is not None:
+                if self._semantic_payload(existing_for_key) == self._semantic_payload(candidate):
+                    return existing_for_key
 
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(candidate)
+                raise DecisionAcceptanceIdempotencyConflictError(
+                    decision_id=candidate.decision_id,
+                    idempotency_key=candidate.idempotency_key,
+                )
+
+            existing_for_decision = next(
+                (
+                    acceptance
+                    for acceptance in acceptances
+                    if acceptance.decision_id == candidate.decision_id
+                ),
+                None,
             )
-        else:
-            self._acceptance_repository.save(candidate)
-        return candidate
+            if existing_for_decision is not None:
+                raise DecisionAlreadyAcceptedError(
+                    decision_id=candidate.decision_id,
+                    acceptance_id=existing_for_decision.id,
+                )
+
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(candidate), owner=lease
+                )
+            else:
+                self._acceptance_repository.save(candidate)
+            return candidate
 
     def list_for_decision(self, decision_id: UUID) -> list[DecisionAcceptance]:
         if self._decision_repository.get_by_id(decision_id) is None:

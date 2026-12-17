@@ -15,7 +15,9 @@ from neural_engine.domain.decision_outcome import DecisionOutcomeMetricValue
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
+from neural_engine.ports.brain_write_scope import BrainWriteLease
 from neural_engine.ports.decision_acceptance_repository import (
     DecisionAcceptanceRepository,
 )
@@ -194,61 +196,93 @@ class DecisionOutcomeService:
         metrics: Mapping[str, DecisionOutcomeMetricValue] | None = None,
         tags: list[str] | None = None,
     ) -> DecisionOutcome:
-        if self._decision_repository.get_by_id(decision_id) is None:
-            raise DecisionOutcomeDecisionNotFoundError(decision_id)
-
-        acceptance = self._acceptance_repository.get_by_id(acceptance_id)
-        if acceptance is None:
-            raise DecisionOutcomeAcceptanceNotFoundError(acceptance_id)
-        if acceptance.decision_id != decision_id:
-            raise DecisionOutcomeAcceptanceMismatchError(
-                acceptance_id, decision_id, acceptance.decision_id
-            )
-
-        if not action_ids:
-            raise DecisionOutcomeActionsRequiredError()
-        seen: set[UUID] = set()
-        for action_id in action_ids:
-            if action_id in seen:
-                raise DecisionOutcomeDuplicateActionError(action_id)
-            seen.add(action_id)
-
-        actions = [
-            self._load_and_validate_action(action_id, decision_id, acceptance_id)
-            for action_id in action_ids
-        ]
-        earliest_started_at = min(action.started_at for action in actions)
-        if validated_at.tzinfo is not None and validated_at < earliest_started_at:
-            raise DecisionOutcomeValidationBeforeActionError(validated_at, earliest_started_at)
-
-        candidate = DecisionOutcome(
-            decision_id=decision_id,
-            acceptance_id=acceptance_id,
-            action_ids=tuple(action_ids),
-            result=result,
-            summary=summary,
-            validated_by=validated_by,
-            validated_at=validated_at,
-            evidence_references=tuple(evidence_references or []),
-            metrics=metrics or {},
-            idempotency_key=idempotency_key,
-            tags=tuple(tags or []),
+        return self.add_with_admission(
+            decision_id,
+            acceptance_id,
+            action_ids,
+            result,
+            summary,
+            validated_by,
+            validated_at,
+            idempotency_key,
+            evidence_references,
+            metrics,
+            tags,
+            owner=None,
         )
 
-        outcomes = self._outcome_repository.load_all()
-        existing = self._find_by_idempotency_key(outcomes, candidate)
-        if existing is not None:
-            if self._semantic_payload(existing) == self._semantic_payload(candidate):
-                return existing
-            raise DecisionOutcomeIdempotencyConflictError(decision_id, idempotency_key)
+    def add_with_admission(
+        self,
+        decision_id: UUID,
+        acceptance_id: UUID,
+        action_ids: list[UUID],
+        result: DecisionOutcomeResult,
+        summary: str,
+        validated_by: str,
+        validated_at: datetime,
+        idempotency_key: str,
+        evidence_references: list[EvidenceReference] | None = None,
+        metrics: Mapping[str, DecisionOutcomeMetricValue] | None = None,
+        tags: list[str] | None = None,
+        *,
+        owner: BrainWriteLease | None,
+    ) -> DecisionOutcome:
+        with controlled_write(self._mutation_coordinator, owner) as lease:
+            if self._decision_repository.get_by_id(decision_id) is None:
+                raise DecisionOutcomeDecisionNotFoundError(decision_id)
 
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(candidate)
+            acceptance = self._acceptance_repository.get_by_id(acceptance_id)
+            if acceptance is None:
+                raise DecisionOutcomeAcceptanceNotFoundError(acceptance_id)
+            if acceptance.decision_id != decision_id:
+                raise DecisionOutcomeAcceptanceMismatchError(
+                    acceptance_id, decision_id, acceptance.decision_id
+                )
+
+            if not action_ids:
+                raise DecisionOutcomeActionsRequiredError()
+            seen: set[UUID] = set()
+            for action_id in action_ids:
+                if action_id in seen:
+                    raise DecisionOutcomeDuplicateActionError(action_id)
+                seen.add(action_id)
+
+            actions = [
+                self._load_and_validate_action(action_id, decision_id, acceptance_id)
+                for action_id in action_ids
+            ]
+            earliest_started_at = min(action.started_at for action in actions)
+            if validated_at.tzinfo is not None and validated_at < earliest_started_at:
+                raise DecisionOutcomeValidationBeforeActionError(validated_at, earliest_started_at)
+
+            candidate = DecisionOutcome(
+                decision_id=decision_id,
+                acceptance_id=acceptance_id,
+                action_ids=tuple(action_ids),
+                result=result,
+                summary=summary,
+                validated_by=validated_by,
+                validated_at=validated_at,
+                evidence_references=tuple(evidence_references or []),
+                metrics=metrics or {},
+                idempotency_key=idempotency_key,
+                tags=tuple(tags or []),
             )
-        else:
-            self._outcome_repository.save(candidate)
-        return candidate
+
+            outcomes = self._outcome_repository.load_all()
+            existing = self._find_by_idempotency_key(outcomes, candidate)
+            if existing is not None:
+                if self._semantic_payload(existing) == self._semantic_payload(candidate):
+                    return existing
+                raise DecisionOutcomeIdempotencyConflictError(decision_id, idempotency_key)
+
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(candidate), owner=lease
+                )
+            else:
+                self._outcome_repository.save(candidate)
+            return candidate
 
     def list_for_decision(self, decision_id: UUID) -> list[DecisionOutcome]:
         self._require_decision(decision_id)

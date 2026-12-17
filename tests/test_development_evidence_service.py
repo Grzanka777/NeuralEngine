@@ -324,7 +324,7 @@ def test_apply_converts_component_brain_trust_failure_to_controlled_error(
     def reject(*args: object, **kwargs: object) -> object:
         raise error
 
-    monkeypatch.setattr(service._decision_service, "add", reject)
+    monkeypatch.setattr(service._decision_service, "add_with_admission", reject)
 
     with pytest.raises(DevelopmentEvidenceTrustError, match="fixture trust rejection"):
         service.apply(candidate, authority_confirmed=True)

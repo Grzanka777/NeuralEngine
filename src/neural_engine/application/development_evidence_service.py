@@ -47,6 +47,7 @@ from neural_engine.domain import (
     ExperienceResult,
 )
 from neural_engine.domain.decision_outcome import DecisionOutcomeMetricValue
+from neural_engine.ports.brain_write_scope import BrainWriteLease, WriteScope, uncoordinated_write
 from neural_engine.ports.development_evidence_source import (
     DevelopmentEvidenceSnapshot,
     DevelopmentEvidenceSource,
@@ -227,7 +228,10 @@ class DevelopmentEvidenceService:
         outcome_service: DecisionOutcomeService,
         review_service: DecisionReviewService,
         experience_service: ExperienceService,
+        *,
+        write_scope: WriteScope = uncoordinated_write,
     ) -> None:
+        self._write_scope = write_scope
         self._source = source
         self._decision_service = decision_service
         self._acceptance_service = acceptance_service
@@ -314,99 +318,105 @@ class DevelopmentEvidenceService:
                 "Explicit apply authority is required; preview never writes."
             )
 
-        fresh = self.preview(candidate.request, candidate.records)
-        if fresh.source_facts != candidate.source_facts:
-            raise DevelopmentEvidenceConflictError(
-                "Prompt, review, or Git evidence changed after preview; apply is rejected."
-            )
+        with self._write_scope(None) as lease:
+            fresh = self.preview(candidate.request, candidate.records)
+            if fresh.source_facts != candidate.source_facts:
+                raise DevelopmentEvidenceConflictError(
+                    "Prompt, review, or Git evidence changed after preview; apply is rejected."
+                )
 
-        records = fresh.records
-        references = list(fresh.evidence_references)
-        key = self._replay_key(fresh.replay_identity)
-        try:
-            decision = self._decision_service.add(
-                project_key=records.project_key,
-                title=records.title,
-                objective=records.objective,
-                context_summary=records.context_summary,
-                alternatives=list(records.alternatives),
-                proposed_option=records.proposed_option,
-                rationale=records.rationale,
-                proposed_by=records.proposed_by,
-                idempotency_key=key,
-                observation_ids=list(records.observation_ids),
-                evidence_references=references,
-                tags=list(records.tags),
-            )
-            acceptance = self._acceptance_service.accept(
-                decision_id=decision.id,
-                accepted_by=records.accepted_by,
-                reason=records.acceptance_reason,
-                idempotency_key=key,
-                evidence_references=references,
-                tags=list(records.tags),
-            )
-            action = self._action_service.add(
-                decision_id=decision.id,
-                acceptance_id=acceptance.id,
-                action_type=records.action_type,
-                summary=records.action_summary,
-                performed_by=records.performed_by,
-                started_at=records.started_at,
-                completed_at=records.completed_at,
-                idempotency_key=key,
-                evidence_references=references,
-                tags=list(records.tags),
-            )
-            outcome = self._outcome_service.add(
-                decision_id=decision.id,
-                acceptance_id=acceptance.id,
-                action_ids=[action.id],
-                result=records.outcome_result,
-                summary=records.outcome_summary,
-                validated_by=records.validated_by,
-                validated_at=records.validated_at,
-                metrics=records.outcome_metrics,
-                idempotency_key=key,
-                evidence_references=references,
-                tags=list(records.tags),
-            )
-            review = self._review_service.add(
-                decision_id=decision.id,
-                acceptance_id=acceptance.id,
-                outcome_ids=[outcome.id],
-                reviewed_by=records.reviewed_by,
-                reviewed_at=records.reviewed_at,
-                assessment=records.review_assessment,
-                summary=records.review_summary,
-                findings=list(records.findings),
-                candidate_lessons=list(records.candidate_lessons),
-                confidence=records.review_confidence,
-                idempotency_key=key,
-                evidence_references=references,
-                tags=list(records.tags),
-            )
-            experience = self._promote(records.promotion, review, key)
-        except BrainTrustMutationError as error:
-            raise DevelopmentEvidenceTrustError(str(error)) from error
-        except (
-            DecisionIdempotencyConflictError,
-            DecisionAcceptanceIdempotencyConflictError,
-            DecisionActionIdempotencyConflictError,
-            DecisionOutcomeIdempotencyConflictError,
-            DecisionReviewIdempotencyConflictError,
-            DecisionReviewPromotionIdempotencyConflictError,
-        ) as error:
-            raise DevelopmentEvidenceConflictError(str(error)) from error
+            records = fresh.records
+            references = list(fresh.evidence_references)
+            key = self._replay_key(fresh.replay_identity)
+            try:
+                decision = self._decision_service.add_with_admission(
+                    project_key=records.project_key,
+                    title=records.title,
+                    objective=records.objective,
+                    context_summary=records.context_summary,
+                    alternatives=list(records.alternatives),
+                    proposed_option=records.proposed_option,
+                    rationale=records.rationale,
+                    proposed_by=records.proposed_by,
+                    idempotency_key=key,
+                    owner=lease,
+                    observation_ids=list(records.observation_ids),
+                    evidence_references=references,
+                    tags=list(records.tags),
+                )
+                acceptance = self._acceptance_service.accept_with_admission(
+                    decision_id=decision.id,
+                    accepted_by=records.accepted_by,
+                    reason=records.acceptance_reason,
+                    idempotency_key=key,
+                    owner=lease,
+                    evidence_references=references,
+                    tags=list(records.tags),
+                )
+                action = self._action_service.add_with_admission(
+                    decision_id=decision.id,
+                    acceptance_id=acceptance.id,
+                    action_type=records.action_type,
+                    summary=records.action_summary,
+                    performed_by=records.performed_by,
+                    started_at=records.started_at,
+                    completed_at=records.completed_at,
+                    idempotency_key=key,
+                    owner=lease,
+                    evidence_references=references,
+                    tags=list(records.tags),
+                )
+                outcome = self._outcome_service.add_with_admission(
+                    decision_id=decision.id,
+                    acceptance_id=acceptance.id,
+                    action_ids=[action.id],
+                    result=records.outcome_result,
+                    summary=records.outcome_summary,
+                    validated_by=records.validated_by,
+                    validated_at=records.validated_at,
+                    metrics=records.outcome_metrics,
+                    idempotency_key=key,
+                    owner=lease,
+                    evidence_references=references,
+                    tags=list(records.tags),
+                )
+                review = self._review_service.add_with_admission(
+                    decision_id=decision.id,
+                    acceptance_id=acceptance.id,
+                    outcome_ids=[outcome.id],
+                    reviewed_by=records.reviewed_by,
+                    reviewed_at=records.reviewed_at,
+                    assessment=records.review_assessment,
+                    summary=records.review_summary,
+                    findings=list(records.findings),
+                    candidate_lessons=list(records.candidate_lessons),
+                    confidence=records.review_confidence,
+                    idempotency_key=key,
+                    owner=lease,
+                    evidence_references=references,
+                    tags=list(records.tags),
+                )
+                experience = self._promote(records.promotion, review, key, lease)
+            except BrainTrustMutationError as error:
+                raise DevelopmentEvidenceTrustError(str(error)) from error
+            except (
+                DecisionIdempotencyConflictError,
+                DecisionAcceptanceIdempotencyConflictError,
+                DecisionActionIdempotencyConflictError,
+                DecisionOutcomeIdempotencyConflictError,
+                DecisionReviewIdempotencyConflictError,
+                DecisionReviewPromotionIdempotencyConflictError,
+            ) as error:
+                raise DevelopmentEvidenceConflictError(str(error)) from error
 
-        return DevelopmentEvidenceApplyResult(
-            decision=decision,
-            acceptance=acceptance,
-            action=action,
-            outcome=outcome,
-            review=review,
-            experience=experience,
-        )
+            return DevelopmentEvidenceApplyResult(
+                decision=decision,
+                acceptance=acceptance,
+                action=action,
+                outcome=outcome,
+                review=review,
+                experience=experience,
+            )
 
     def _read(self, request: DevelopmentEvidenceRequest) -> DevelopmentEvidenceSnapshot:
         return self._source.read(
@@ -596,10 +606,11 @@ class DevelopmentEvidenceService:
         promotion: ExperiencePromotionInput | None,
         review: DecisionReview,
         key: str,
+        owner: BrainWriteLease | None,
     ) -> Experience | None:
         if promotion is None:
             return None
-        return self._experience_service.add_from_decision_review(
+        return self._experience_service.add_from_decision_review_with_admission(
             decision_review_id=review.id,
             source_selectors=[
                 DecisionReviewPromotionSelector(kind=item.kind, index=item.index)
@@ -608,6 +619,7 @@ class DevelopmentEvidenceService:
             promoted_by=promotion.promoted_by,
             promotion_reason=promotion.promotion_reason,
             idempotency_key=key,
+            owner=owner,
             title=promotion.title,
             context=promotion.context,
             action=promotion.action,

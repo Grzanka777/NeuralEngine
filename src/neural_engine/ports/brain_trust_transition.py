@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TypeVar
 from uuid import UUID
 
 from neural_engine.core.brain_trust import TargetAction
+from neural_engine.ports.brain_write_scope import BrainWriteLease, uncoordinated_write
 
 RecordT = TypeVar("RecordT", contravariant=True)
 
@@ -41,8 +43,20 @@ class ControlledReplaceWriter(Protocol[RecordT]):
 class BrainTrustMutationCoordinator(Protocol):
     """Application-facing port for one controlled Brain mutation."""
 
-    def execute(self, target: ControlledMutationTarget) -> None:
+    def admit(
+        self, owner: BrainWriteLease | None = None
+    ) -> AbstractContextManager[BrainWriteLease]: ...
+
+    def execute(
+        self, target: ControlledMutationTarget, *, owner: BrainWriteLease | None = None
+    ) -> None:
         """Execute one ordinary mutation using the frozen trust ordering."""
+
+
+def controlled_write(
+    coordinator: BrainTrustMutationCoordinator | None, owner: BrainWriteLease | None
+) -> AbstractContextManager[BrainWriteLease | None]:
+    return uncoordinated_write(owner) if coordinator is None else coordinator.admit(owner)
 
 
 class BrainTrustRecoveryCoordinator(Protocol):

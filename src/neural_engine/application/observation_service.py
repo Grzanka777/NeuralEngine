@@ -7,6 +7,7 @@ from neural_engine.domain import Observation
 from neural_engine.ports.brain_trust_transition import (
     BrainTrustMutationCoordinator,
     ControlledCreateWriter,
+    controlled_write,
 )
 from neural_engine.ports.observation_repository import ObservationRepository
 
@@ -41,29 +42,30 @@ class ObservationService:
         content: str,
         tags: list[str] | None = None,
     ) -> AddObservationResult:
-        existing_observations = self._repository.load_all()
-        duplicate_ids = [
-            observation.id
-            for observation in existing_observations
-            if observation.content == content
-        ]
+        with controlled_write(self._mutation_coordinator, None) as lease:
+            existing_observations = self._repository.load_all()
+            duplicate_ids = [
+                observation.id
+                for observation in existing_observations
+                if observation.content == content
+            ]
 
-        observation = Observation(
-            content=content,
-            tags=tags or [],
-        )
-
-        if self._controlled_writer is not None and self._mutation_coordinator is not None:
-            self._mutation_coordinator.execute(
-                self._controlled_writer.controlled_create_target(observation)
+            observation = Observation(
+                content=content,
+                tags=tags or [],
             )
-        else:
-            self._repository.save(observation)
 
-        return AddObservationResult(
-            observation=observation,
-            duplicate_ids=duplicate_ids,
-        )
+            if self._controlled_writer is not None and self._mutation_coordinator is not None:
+                self._mutation_coordinator.execute(
+                    self._controlled_writer.controlled_create_target(observation), owner=lease
+                )
+            else:
+                self._repository.save(observation)
+
+            return AddObservationResult(
+                observation=observation,
+                duplicate_ids=duplicate_ids,
+            )
 
     def list_observations(self) -> list[Observation]:
         return self._repository.load_all()
